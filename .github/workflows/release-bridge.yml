@@ -98,6 +98,8 @@ jobs:
     if: ${{ always() && !cancelled() }}
     runs-on: ubuntu-latest
     steps:
+      - uses: actions/checkout@v4
+
       - uses: actions/download-artifact@v4
         with:
           path: dist-assets
@@ -122,12 +124,11 @@ jobs:
           echo "tag=${TAG}" >> "$GITHUB_OUTPUT"
           echo "title=Interview Study Bridge ${VER}" >> "$GITHUB_OUTPUT"
 
-      - uses: actions/checkout@v4
-
       - name: Publish GitHub Release
         uses: softprops/action-gh-release@v2
         with:
           tag_name: ${{ steps.meta.outputs.tag }}
           name: ${{ steps.meta.outputs.title }}
           files: dist-assets/*
+          fail_on_unmatched_files: true
           make_latest: true
