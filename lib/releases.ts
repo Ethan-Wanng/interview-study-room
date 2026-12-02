@@ -14,6 +14,11 @@ export {BRIDGE_RELEASE,compareSemver,groupReleasesByDay,type BridgeRelease,type 
 export const APP_VERSION=VERSION_CURRENT;
 
 export const RELEASES:Release[]=[
+ {version:'2026.12.03-1',date:'2026-12-03',title:'后端通用全 6 大多语言实践专题上线（56 关全覆盖 Go / Java / Python）',changes:[
+  '后端通用全面升级为 6 个循序渐进多语言动手实战专题，补齐全部从零配置到原理调优与多语言代码实践：后端基础与 Web 工程（8 关）、MySQL 与关系型数据库（12 关）、Redis 与缓存工程（8 关）、网络/Linux 与操作系统（8 关）、消息队列与搜索引擎（8 关）、微服务/云原生与系统设计（12 关），合计 56 关。',
+  '保留原有 20 关经典总览入口及历史通关进度向新专题平滑迁移。',
+  'Beta 站点同步上线后端 6 专题三级树形目录、专项侧栏与 JD 调研管理及版本更新日志页。',
+ ]},
  {version:'2026.12.01-1',date:'2026-12-01',title:'参考简历项目复用与 AI 客服演练更新',changes:[
   '不同 JD 的参考简历可以复用同账号已有的项目描述。',
   '站点自动答疑按问题难度选择模型，遇到中断可切换重试。',

@@ -3,7 +3,7 @@ export type BridgeRelease={version:string;date:string;title:string;changes:strin
 export type ReleaseDay={date:string;releases:Release[]};
 
 // 当前站点发布版本号；每次上线前同步更新此值及 lib/releases.ts 顶部条目。
-export const APP_VERSION='2026.12.01-1';
+export const APP_VERSION='2026.12.03-1';
 
 export function compareSemver(a?:string|null,b?:string|null):number{
  const pa=String(a||'').replace(/^v/i,'').split('.').map(n=>parseInt(n,10)||0);

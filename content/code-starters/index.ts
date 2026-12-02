@@ -36,9 +36,13 @@ import {aiPaperStarters} from './ai-papers';
 import {backendPaperStarters} from './backend-papers';
 import {backendDbStarters} from './backend-db';
 import {backendMsStarters} from './backend-ms';
+import {backendBasicsStarters} from './backend-basics';
+import {backendRedisStarters} from './backend-redis';
+import {backendNetOsStarters} from './backend-net-os';
+import {backendMqEsStarters} from './backend-mq-es';
 import {projectStarters} from './project';
 
-export const codeStarters:StarterMap={...rrfStarters,...aiExamStartersA,...aiExamStartersB,...aiExamStartersC,...aiExamStartersD,...aiExamStartersE,...aiExamStartersF,...aiExamStartersG,...aiJourneyStartersA,...aiJourneyStartersB,...aiJourneyStartersC,...aiJourneyStartersD,...aiJourneyStartersE,...backendStartersA,...backendStartersB,...backendStartersC,...backendStartersD,...backendStartersE,...backendStartersF,...backendStartersG,...sqlStarters,...goStartersA,...goStartersB,...frontendStartersA,...frontendStartersB,...rustLevelStarters,...rustExamStarters,...rustPaperStarters,...pythonLevelStarters,...pythonExamStarters,...pythonPaperStarters,...aiPaperStarters,...backendPaperStarters,...backendDbStarters,...backendMsStarters,...projectStarters};
+export const codeStarters:StarterMap={...rrfStarters,...aiExamStartersA,...aiExamStartersB,...aiExamStartersC,...aiExamStartersD,...aiExamStartersE,...aiExamStartersF,...aiExamStartersG,...aiJourneyStartersA,...aiJourneyStartersB,...aiJourneyStartersC,...aiJourneyStartersD,...aiJourneyStartersE,...backendStartersA,...backendStartersB,...backendStartersC,...backendStartersD,...backendStartersE,...backendStartersF,...backendStartersG,...sqlStarters,...goStartersA,...goStartersB,...frontendStartersA,...frontendStartersB,...rustLevelStarters,...rustExamStarters,...rustPaperStarters,...pythonLevelStarters,...pythonExamStarters,...pythonPaperStarters,...aiPaperStarters,...backendPaperStarters,...backendDbStarters,...backendMsStarters,...backendBasicsStarters,...backendRedisStarters,...backendNetOsStarters,...backendMqEsStarters,...projectStarters};
 
 const resolveStarterId=(id:string)=>codeStarters[id]?id:(id.includes(':')?id.slice(id.lastIndexOf(':')+1):id);
 

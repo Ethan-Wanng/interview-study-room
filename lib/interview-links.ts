@@ -3,7 +3,11 @@ import {goLevels} from '@/content/go-journey';
 import {goInterviewByLevel} from '@/content/go-links';
 import {backendLevels} from '@/content/backend-journey';
 import {backendInterviewByLevel} from '@/content/backend-links';
+import {backendBasicsLevels,backendBasicsInterviewByLevel} from '@/content/backend-basics-journey';
 import {backendDbLevels,backendDbInterviewByLevel} from '@/content/backend-db-journey';
+import {backendRedisLevels,backendRedisInterviewByLevel} from '@/content/backend-redis-journey';
+import {backendNetOsLevels,backendNetOsInterviewByLevel} from '@/content/backend-net-os-journey';
+import {backendMqEsLevels,backendMqEsInterviewByLevel} from '@/content/backend-mq-es-journey';
 import {backendMsLevels,backendMsInterviewByLevel} from '@/content/backend-ms-journey';
 import {aiLevels} from '@/content/ai-journey';
 import {interviewByLevel as aiInterviewByLevel} from '@/content/ai-links';
@@ -22,7 +26,11 @@ export const courseOfTrack:Record<string,{href:string;name:[string,string];icon:
 };
 const courses:[string,string,[string,string],{id:string;title:string;lessons:AiLesson[]}[],Record<string,string[]>][]=[
  ['go','/learn/go',courseOfTrack.go.name,goLevels,goInterviewByLevel],
+ ['backend','/learn/backend-basics',['后端 · 基础与工程','Backend · Basics'],backendBasicsLevels,backendBasicsInterviewByLevel],
  ['backend','/learn/backend-db',['后端 · MySQL 数据库','Backend · MySQL'],backendDbLevels,backendDbInterviewByLevel],
+ ['backend','/learn/backend-redis',['后端 · Redis 缓存','Backend · Redis'],backendRedisLevels,backendRedisInterviewByLevel],
+ ['backend','/learn/backend-net-os',['后端 · 网络与操作系统','Backend · Net & OS'],backendNetOsLevels,backendNetOsInterviewByLevel],
+ ['backend','/learn/backend-mq-es',['后端 · 消息队列与搜索','Backend · MQ & ES'],backendMqEsLevels,backendMqEsInterviewByLevel],
  ['backend','/learn/backend-ms',['后端 · 微服务与云原生','Backend · Microservices'],backendMsLevels,backendMsInterviewByLevel],
  ['backend','/learn/backend',courseOfTrack.backend.name,backendLevels,backendInterviewByLevel],
  ['ai-development','/learn/ai',courseOfTrack['ai-development'].name,aiLevels,aiInterviewByLevel],

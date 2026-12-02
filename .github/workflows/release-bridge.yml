@@ -11,6 +11,7 @@ permissions:
 
 jobs:
   build:
+    timeout-minutes: 25
     strategy:
       fail-fast: false
       matrix:
@@ -18,7 +19,7 @@ jobs:
           - os: windows-latest
             asset: InterviewStudyBridge-win-x64.exe
             platform: win32
-          - os: macos-latest
+          - os: macos-15
             asset: InterviewStudyBridge-darwin-arm64
             platform: darwin
           - os: macos-15-intel
@@ -94,12 +95,19 @@ jobs:
 
   release:
     needs: build
+    if: ${{ always() && !cancelled() }}
     runs-on: ubuntu-latest
     steps:
       - uses: actions/download-artifact@v4
         with:
           path: dist-assets
           merge-multiple: true
+
+      - name: Verify at least one artifact built
+        shell: bash
+        run: |
+          ls -la dist-assets || true
+          test -n "$(ls -A dist-assets 2>/dev/null)"
 
       - name: Resolve release metadata
         id: meta
