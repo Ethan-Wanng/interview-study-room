@@ -1,9 +1,12 @@
+import {loadTemplateProjects, projectReferencePrompt} from '@/lib/jd-project-library';
 import { AuthError, assertSameOrigin, sessionUser } from '@/lib/site-auth';
 import {
  buildJdPhaseQuizzesInput,
  buildJdProjectDrillInput,
  buildJdProjectDrillRegenQuizInput,
  buildJdResumeInput,
+ buildJdResumeRewriteInput,
+ buildJdSingleProjectRewriteInput,
  buildJdStage1Input,
  buildJdStage2QuestionsInput,
  buildJdStudyRegenQuizInput,
@@ -13,18 +16,21 @@ import {
  getJdResearchPhaseQuizzesSystemPrompt,
  getJdResearchStage1SystemPrompt,
  getJdResearchStage2QuestionsSystemPrompt,
+ getJdResumeRewriteSystemPrompt,
  getJdResumeSystemPrompt,
+ getJdSingleProjectRewriteSystemPrompt,
  getJdStudyRegenQuizSystemPrompt,
  getReusedQuizzesForPhase,
  mergeStage2Parts,
  parseAndEnrichJdReport,
  parseJdProjectDrill,
  parseJdReferenceResume,
+ parseJdSingleResumeProject,
  parsePhaseQuizzes,
  parseSingleStudyQuiz,
 } from '@/lib/jd-research-server';
 import type { AiQuiz } from '@/content/journey';
-import type { JdInputKind, JdResearchReport } from '@/lib/jd-research-types';
+import type { JdInputKind, JdResumeProject, JdResearchReport } from '@/lib/jd-research-types';
 
 export const dynamic = 'force-dynamic';
 const noCache = { 'Cache-Control': 'no-store' };
@@ -103,19 +109,56 @@ export async function POST(req: Request) {
     const kind: JdInputKind = body.kind === 'experience' ? 'experience' : 'jd';
     const source = typeof body.source === 'string' ? body.source.trim().slice(0, 12_000) : '';
     const report = body.report as JdResearchReport | undefined;
+    const userResume = typeof body.userResume === 'string' ? body.userResume.replace(/\r\n/g, '\n').trim().slice(0, 10_000) : '';
     if (!report || !report.roleTitle) {
      throw new AuthError('缺少调研报告。', 400);
     }
+    const isRewrite = userResume.length >= 30;
+    const library=isRewrite||body.bypassCache===true?[]:await loadTemplateProjects(user.id,String(body.recordId??''));
+
     return Response.json(
      {
-      system: getJdResumeSystemPrompt(),
-      user: buildJdResumeInput({ kind, source, report }),
+      system: isRewrite ? getJdResumeRewriteSystemPrompt() : getJdResumeSystemPrompt(),
+      user: isRewrite ? buildJdResumeRewriteInput({ kind, source, report, userResume }) : buildJdResumeInput({ kind, source, report })+projectReferencePrompt(library),
+      library,
+      mode: isRewrite ? 'rewrite' : 'template',
      },
      { headers: noCache },
     );
    }
 
-   if (task === 'project-drill') {
+   if (task === 'resume-project') {
+    const kind: JdInputKind = body.kind === 'experience' ? 'experience' : 'jd';
+    const source = typeof body.source === 'string' ? body.source.trim().slice(0, 12_000) : '';
+    const report = body.report as JdResearchReport | undefined;
+    const projIdx = Number(body.projIdx);
+    const projectNote = typeof body.projectNote === 'string' ? body.projectNote.trim().slice(0, 1500) : '';
+    const project = Number.isInteger(projIdx) ? report?.resume?.projects?.[projIdx] : undefined;
+    if (!report || !project) {
+     throw new AuthError('未找到要重写的简历项目。', 400);
+    }
+    return Response.json(
+     {
+      system: getJdSingleProjectRewriteSystemPrompt(),
+      user: buildJdSingleProjectRewriteInput({ kind, source, report, project, projIdx, projectNote }),
+     },
+     { headers: noCache },
+    );
+   }
+
+   if (task === 'resume-project') {
+   const rawText = typeof body.rawText === 'string' ? body.rawText : '';
+   const projIdx = Number(body.projIdx);
+   const project = parseJdSingleResumeProject(
+    rawText,
+    Number.isInteger(projIdx) ? projIdx : 0,
+    body.fallbackProject as JdResearchReport['resume'] extends { projects: (infer P)[] } ? P | undefined : never,
+   );
+   if (!project) throw new AuthError('项目重写解析失败，请重试。', 422);
+   return Response.json({ project }, { headers: noCache });
+  }
+
+  if (task === 'project-drill') {
     const kind: JdInputKind = body.kind === 'experience' ? 'experience' : 'jd';
     const source = typeof body.source === 'string' ? body.source.trim().slice(0, 12_000) : '';
     const report = body.report as JdResearchReport | undefined;
@@ -207,9 +250,22 @@ export async function POST(req: Request) {
   if (task === 'resume') {
    const rawText = typeof body.rawText === 'string' ? body.rawText : '';
    const roleTitle = typeof body.roleTitle === 'string' ? body.roleTitle : '';
-   const resume = parseJdReferenceResume(rawText, roleTitle);
+   const forcedMode = body.mode === 'rewrite' ? 'rewrite' : body.mode === 'template' ? 'template' : undefined;
+   const resume = parseJdReferenceResume(rawText, roleTitle, forcedMode, forcedMode==="template"&&Array.isArray(body.library)?body.library.slice(0,40) as JdResumeProject[]:[]);
    if (!resume) throw new AuthError('参考简历解析失败，请重试。', 422);
    return Response.json({ resume }, { headers: noCache });
+  }
+
+  if (task === 'resume-project') {
+   const rawText = typeof body.rawText === 'string' ? body.rawText : '';
+   const projIdx = Number(body.projIdx);
+   const project = parseJdSingleResumeProject(
+    rawText,
+    Number.isInteger(projIdx) ? projIdx : 0,
+    body.fallbackProject as JdResearchReport['resume'] extends { projects: (infer P)[] } ? P | undefined : never,
+   );
+   if (!project) throw new AuthError('项目重写解析失败，请重试。', 422);
+   return Response.json({ project }, { headers: noCache });
   }
 
   if (task === 'project-drill') {

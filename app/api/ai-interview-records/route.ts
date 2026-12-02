@@ -1,8 +1,9 @@
-import { env } from 'cloudflare:workers';
 import { AuthError, assertSameOrigin, sessionUser } from '@/lib/site-auth';
+import { deriveDomainSecret } from '@/lib/secret-crypto';
 import {
  deleteAiInterviewRecord,
  getAiInterviewRecord,
+ listAiInterviewRecordSummaries,
  listAiInterviewRecords,
  saveAiInterviewRecord,
  type AiInterviewKind,
@@ -14,13 +15,11 @@ export const dynamic = 'force-dynamic';
 const noCache = { 'Cache-Control': 'no-store' };
 
 function jdSecret(): string {
- const e = env as unknown as Record<string, string | undefined>;
- return (e?.DEEPSEEK_API_KEY || e?.ADMIN_BOOTSTRAP_HASH || 'isr-jd-sig').slice(0, 48);
+ return deriveDomainSecret('jd-signing-v1').slice(0, 48);
 }
 
 function archSecret(): string {
- const e = env as unknown as Record<string, string | undefined>;
- return (e?.DEEPSEEK_API_KEY || e?.ADMIN_BOOTSTRAP_HASH || 'isr-arch-sig').slice(0, 48);
+ return deriveDomainSecret('arch-signing-v1').slice(0, 48);
 }
 
 async function signResumeToken(kind: AiInterviewKind, userId: string, token: string): Promise<string> {
@@ -36,11 +35,26 @@ export async function GET(req: Request) {
   const user = await sessionUser(req.headers);
   if (!user) throw new AuthError('请先登录。', 401);
   const url = new URL(req.url);
+  const id = (url.searchParams.get('id') || '').trim();
+  if (id) {
+   const rec = await getAiInterviewRecord<Record<string, unknown>>(user.id, id);
+   if (!rec) throw new AuthError('未找到该记录。', 404);
+   if (user.is_guest && rec.kind === 'jd-research') {
+    throw new AuthError('游客不支持 JD / 面经深度调研功能，请登录正式账号。', 403);
+   }
+   const sig = rec.interactionId ? await signResumeToken(rec.kind, user.id, rec.interactionId) : '';
+   const ck = typeof rec.payload?.cacheKey === 'string' ? rec.payload.cacheKey : '';
+   const ckSig = ck ? await signResumeToken(rec.kind, user.id, ck) : '';
+   return Response.json({ item: { ...rec, sig, ckSig } }, { headers: noCache });
+  }
   const kind: AiInterviewKind = url.searchParams.get('kind') === 'architect' ? 'architect' : 'jd-research';
   if (user.is_guest && kind === 'jd-research') {
    throw new AuthError('游客不支持 JD / 面经深度调研功能，请登录正式账号。', 403);
   }
-  const rows = await listAiInterviewRecords<Record<string, unknown>>(user.id, kind);
+  const summaryMode = url.searchParams.get('summary') === '1';
+  const rows = summaryMode
+   ? await listAiInterviewRecordSummaries(user.id, kind)
+   : await listAiInterviewRecords<Record<string, unknown>>(user.id, kind);
   // Attach fresh HMAC signatures so the client can seamlessly resume polling or follow-ups after reload!
   const items = await Promise.all(
    rows.map(async r => {

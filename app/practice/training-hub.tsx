@@ -1,7 +1,7 @@
 'use client';
 import '../ai/ai.css';
-import {useMemo,useState,useSyncExternalStore} from 'react';
-import {ArrowLeft,ArrowRight,Award,ClipboardCheck,Dices,Dumbbell,Lock,NotebookPen,Search,Sparkles,X} from 'lucide-react';
+import {useEffect,useMemo,useState,useSyncExternalStore} from 'react';
+import {ArrowLeft,ArrowRight,Award,ClipboardCheck,Dices,Dumbbell,Lock,NotebookPen,Search,Sparkles,Target,X} from 'lucide-react';
 import {Progress} from '@/components/ui/progress';
 import {useI18n} from '../components/i18n';
 import SiteHeader from '../components/site-header';
@@ -22,9 +22,9 @@ function useSaved(username:string,subjects:HubSubject[]){
  const raw=useSyncExternalStore(subscribe,()=>subjects.map(s=>read(s.storageKey+(username||'guest'))).join('\u0001'),()=>'');
  return raw.split('\u0001').map(parse)}
 
-export function Shell({username,children}:{username:string;children:React.ReactNode}){const {locale}=useI18n(),L=(zh:string,en:string)=>locale==='en'?en:zh;
+export function Shell({username,children}:{username:string;children:React.ReactNode}){
  return <div className="ai-shell"><SiteHeader active="practice" username={username}/>
-  <main className="ai-main">{!username&&<p className="visitor-banner">{L('游客模式 · 成绩只保存在当前浏览器','Guest mode · results are saved in this browser only')}</p>}{children}</main></div>}
+  <main className="ai-main">{children}</main></div>}
 
 // 「训练」首页：按分类横向展开，点击「技术」等分类卡片展示对应学科的训练。
 export default function TrainingHub({username,subjects}:{username:string;subjects:HubSubject[]}){const {locale}=useI18n(),L=(zh:string,en:string)=>locale==='en'?en:zh;
@@ -32,7 +32,20 @@ export default function TrainingHub({username,subjects}:{username:string;subject
  const lazyRaw=useSyncExternalStore(subscribeQuizSessions,()=>readRawQuizStore('lazy-quiz:v1:'+(username||'guest')),()=>null);
  const savedLazy=useMemo(()=>parseLazyQuiz(lazyRaw),[lazyRaw]);
  const [query,setQuery]=useState(''),kw=query.trim().toLowerCase();
- const [activeSpace,setActiveSpace]=useState<string|null>(null);
+ const [activeSpace,setActiveSpace]=useState<string|null>('tech');
+ useEffect(()=>{
+  try{
+   const v=window.sessionStorage.getItem('practice-active-space');
+   if(v==='__none__')setActiveSpace(null);
+   else if(v)setActiveSpace(v);
+  }catch{}
+ },[]);
+ const toggleSpace=(id:string)=>setActiveSpace(prev=>{
+  const next=prev===id?null:id;
+  try{window.sessionStorage.setItem('practice-active-space',next??'__none__')}catch{}
+  return next;
+ });
+ const totalMistakes=saved.reduce((sum,x)=>sum+x.mistakes.length,0);
  const matchedExams=kw?subjects.flatMap(s=>s.exams.filter(e=>`${s.name} ${s.nameEn} ${e.title} ${e.summary}`.toLowerCase().includes(kw)).map(e=>({s,e}))):[];
  const spaceItems=learnSpaces.map(sp=>{
   const list=subjects.filter(s=>s.space===sp.id);
@@ -51,7 +64,7 @@ export default function TrainingHub({username,subjects}:{username:string;subject
  const current=spaceItems.find(x=>x.id===activeSpace);
 
  return <Shell username={username}>
-  <div className="ai-title"><span className="eyebrow">PRACTICE</span><h1>{L('选一门开始训练','Pick a subject to practice')}</h1></div>
+  <div className="ai-title"><h1>{L('选一门开始训练','Pick a subject to practice')}</h1></div>
   <div className="ai-card qb-search-panel" style={{marginBottom:18}}>
    <label className="qb-search-input">
     <Search size={17}/>
@@ -63,13 +76,13 @@ export default function TrainingHub({username,subjects}:{username:string;subject
     {matchedExams.length>0&&<ol className="ai-levels">{matchedExams.map(({s,e})=><li key={s.id+':'+e.id}><a className={'ai-card ai-level ai-exam-card '+e.kind} href={`${s.href}?exam=${e.id}&from=practice`}><span className="ai-num">{s.icon}</span><span className="ai-level-text"><strong>{s.name} · {e.title}</strong><small>{e.summary} · {L(`${e.count} 题`,`${e.count} questions`)}</small></span><span className="ai-level-state">{L('去答题','Start')}<ArrowRight size={15}/></span></a></li>)}</ol>}
    </div>}
   </div>
-  <a href="/practice/lazy" className="ai-card lazy-entry"><span className="learn-icon"><Dices size={26}/></span><span className="lazy-entry-text"><strong>{L('懒人 · 随机测验','Lazy · random quiz')}</strong><span className="muted">{L('选学科、选难度（入门、进阶、高阶、专家或最终）、自定义题量，随机抽题，混在一起打乱顺序作答。','Pick subjects, a level and a count; questions are drawn at random and shuffled together.')}</span></span><b>{savedLazy&&<span className="ai-saved-pill">{answeredCount(savedLazy.results)}/{savedLazy.items.length}</span>}{savedLazy?L('继续','Resume'):L('开始','Start')}<ArrowRight size={16}/></b></a>
-  <SpaceTabs items={spaceItems} active={activeSpace} onToggle={id=>setActiveSpace(p=>p===id?null:id)}>
+  <a href="/practice/lazy" className="ai-card lazy-entry"><span className="learn-icon"><Dices size={26}/></span><span className="lazy-entry-text"><strong>{L('懒人 · 随机测验','Lazy · random quiz')}</strong></span><b>{savedLazy&&<span className="ai-saved-pill">{answeredCount(savedLazy.results)}/{savedLazy.items.length}</span>}{savedLazy?L('继续','Resume'):L('开始','Start')}<ArrowRight size={16}/></b></a>
+  <a href="/practice/weakness" className="ai-card lazy-entry"><span className="learn-icon"><Target size={26}/></span><span className="lazy-entry-text"><strong>{L('薄弱考点画像 · 靶向清剿','Weakness Radar')}</strong></span><b>{totalMistakes>0&&<span className="ai-saved-pill">{totalMistakes}</span>}{L('进入','Open')}<ArrowRight size={16}/></b></a>
+  <SpaceTabs items={spaceItems} active={activeSpace} onToggle={toggleSpace}>
    {current&&<div className="learn-subjects">{current.list.map(s=>{const i=subjects.indexOf(s),{passed,mistakes}=saved[i]??parse(''),done=s.exams.filter(e=>passed.has(e.id)).length,total=s.exams.length,questions=s.exams.reduce((n,e)=>n+e.count,0);
-    const kinds=(k:HubExam['kind'])=>s.exams.filter(e=>e.kind===k).length;
     return <a key={s.id} href={`/practice/${s.id}`} className="ai-card learn-subject">
      <div className="learn-subject-head"><span className="learn-icon">{s.icon}</span><strong>{L(s.name,s.nameEn)}</strong></div>
-     <span className="muted">{L(`${kinds('training')} 次阶段训练、${kinds('stage')} 次阶段考试、${kinds('final')} 次最终考试，共 ${questions} 道新题`,`${kinds('training')} trainings, ${kinds('stage')} stage exams and ${kinds('final')} final · ${questions} new questions`)}{mistakes.length>0?L(` · 错题本 ${mistakes.length} 题`,` · ${mistakes.length} mistakes`):''}</span>
+     <span className="muted">{L(`${questions} 题`,`${questions} questions`)}{mistakes.length>0?L(` · 错题 ${mistakes.length}`,` · ${mistakes.length} mistakes`):''}</span>
      <Progress value={done/total*100}/><span className="learn-foot"><span>{L(`已通过 ${done}/${total}`,`${done}/${total}`)}</span><b><span>{done?L('继续训练','Continue'):L('进入训练','Open')}</span><ArrowRight size={15}/></b></span></a>})}</div>}
   </SpaceTabs>
   
@@ -86,7 +99,7 @@ export function SubjectTraining({username,subject:s}:{username:string;subject:Hu
  const kindName=(k:HubExam['kind'])=>k==='training'?L('阶段训练','Stage training'):k==='stage'?L('阶段考试','Stage exam'):L('最终考试','Final exam');
  return <Shell username={username}>
   <a href="/practice" className="ai-back"><ArrowLeft size={16}/>{L('返回训练','Back to practice')}</a>
-  <div className="ai-title"><span className="eyebrow">PRACTICE · {s.icon}</span><h1>{L(`${s.name}训练`,`${s.nameEn} practice`)}</h1><Progress value={done/s.exams.length*100}/></div>
+  <div className="ai-title"><h1>{L(`${s.name}训练`,`${s.nameEn} practice`)}</h1><Progress value={done/s.exams.length*100}/></div>
   <div className="ai-card qb-search-panel" style={{marginBottom:16}}>
    <div className="qb-search-row">
     <label className="qb-search-input">

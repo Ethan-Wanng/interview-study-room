@@ -3,6 +3,7 @@ import {useState} from 'react';
 import {ArrowUpRight,Check,Copy,Download,X} from 'lucide-react';
 import {Dialog as DialogPrimitive} from 'radix-ui';
 import {LOCAL_BRIDGE_PROVIDERS,LOCAL_PROVIDER_LABEL,type LocalBridgeProvider} from '@/lib/local-bridge-config';
+import {BRIDGE_RELEASE} from '@/lib/version';
 
 export const BRIDGE_LAUNCH_CMD='npx -y interview-study-bridge@latest';
 export const BRIDGE_INSTALL_CLI_CMD='npx -y interview-study-bridge@latest install';
@@ -89,7 +90,7 @@ export function LocalBridgeGuideContent({L}:{L:(zh:string,en:string)=>string}){
     </div>
     <div className="lb-dl-grid">
      {BRIDGE_DOWNLOADS.map(d=>(
-      <a key={d.os} href={`/api/bridge-download?os=${d.os}`} download className="button secondary lb-dl-btn">
+      <a key={d.os} href={`/api/bridge-download?os=${d.os}&v=${BRIDGE_RELEASE.version}`} download className="button secondary lb-dl-btn">
        <Download size={14}/> {d.label}
       </a>
      ))}

@@ -1,4 +1,4 @@
-import { env } from 'cloudflare:workers';
+import { deriveDomainSecret } from '@/lib/secret-crypto';
 import { AuthError, assertSameOrigin, rateLimit, sessionUser } from '@/lib/site-auth';
 import { currentAdmin } from '@/lib/admin-auth';
 import { beijingDayWindow, refundDailyJdQuota, tryConsumeDailyJdQuota } from '@/lib/jd-daily-limit';
@@ -44,8 +44,7 @@ export const dynamic = 'force-dynamic';
 const noCache = { 'Cache-Control': 'no-store' };
 
 function signingSecret(): string {
- const e = env as unknown as Record<string, string | undefined>;
- return (e?.DEEPSEEK_API_KEY || e?.ADMIN_BOOTSTRAP_HASH || 'isr-jd-sig').slice(0, 48);
+ return deriveDomainSecret('jd-signing-v1').slice(0, 48);
 }
 
 async function signToken(userId: string, token: string): Promise<string> {

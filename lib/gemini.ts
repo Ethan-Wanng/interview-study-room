@@ -1,3 +1,4 @@
+import { TUTOR_ROUTER, TUTOR_REFUSAL, parseTutorRoute } from './tutor-routing';
 import {env} from 'cloudflare:workers';
 import {parseGradeModel,type GradeItem,type GradeModelId,type GradeResult} from './grade-types';
 import {DEFAULT_TUTOR_MODEL,TUTOR_MODELS,type TutorContext,type TutorMessage} from './tutor-types';
@@ -78,7 +79,7 @@ async function runProviderStream(
  jsonMode:boolean,
  maxTokens:number|undefined,
  onText:(t:string)=>void,
- opts:{thinking?:boolean;thinkingLevel?:ThinkingLevel;onThink?:(t:string)=>void;onUsage?:(u:ProviderUsage)=>void;signal?:AbortSignal;firstTimeoutMs?:number;idleTimeoutMs?:number;totalTimeoutMs?:number}={}
+ opts:{requireComplete?:boolean;thinking?:boolean;thinkingLevel?:ThinkingLevel;onThink?:(t:string)=>void;onUsage?:(u:ProviderUsage)=>void;signal?:AbortSignal;firstTimeoutMs?:number;idleTimeoutMs?:number;totalTimeoutMs?:number}={}
 ):Promise<string>{
  const firstMs=opts.firstTimeoutMs??FIRST,idleMs=opts.idleTimeoutMs??0,totalMs=opts.totalTimeoutMs??TOTAL;
  const ctl=new AbortController(),onAbort=()=>ctl.abort();if(opts.signal){if(opts.signal.aborted)ctl.abort();else opts.signal.addEventListener('abort',onAbort,{once:true})}
@@ -159,14 +160,18 @@ async function runProviderStream(
     res=await postMessages(fallbackExtra);
    }
    if(!res.ok)throw new GradeError(`${provider}:${model} ${res.status}`);
+   let ended=false,stopReason="";
    let msgInTok=0,msgCacheTok=0,msgCacheCreateTok=0,msgOutTok=0,msgSawUsage=false;
    for await(const data of sseLines(res)){
     const ev=JSON.parse(data) as {
      type?:string;
-     delta?:{type?:string;text?:string;thinking?:string};
+     delta?:{type?:string;text?:string;thinking?:string;stop_reason?:string};
      message?:{usage?:{input_tokens?:number;cache_read_input_tokens?:number;cache_creation_input_tokens?:number;output_tokens?:number}};
      usage?:{input_tokens?:number;cache_read_input_tokens?:number;cache_creation_input_tokens?:number;output_tokens?:number};
     };
+    if(ev.type==='error')throw new GradeError('provider stream error');
+    if(ev.type==='message_stop')ended=true;
+    if(ev.delta?.stop_reason)stopReason=ev.delta.stop_reason;
     const u=ev.type==='message_start'?ev.message?.usage:ev.usage;
     if(u){
      msgSawUsage=true;
@@ -179,6 +184,7 @@ async function runProviderStream(
     if(ev.delta?.type==='text_delta'&&ev.delta.text)emit(ev.delta.text);
     else if(ev.delta?.type==='thinking_delta'&&ev.delta.thinking)think(ev.delta.thinking);
    }
+   if(opts.requireComplete&&(!ended||!["end_turn","stop_sequence"].includes(stopReason)))throw new GradeError("incomplete answer");
    if(msgSawUsage){
     const totalIn=msgInTok+msgCacheTok+msgCacheCreateTok;
     opts.onUsage?.({
@@ -231,11 +237,15 @@ async function runProviderStream(
     res=await postOpenAi(ds?{thinking:{type:dsThinking?'enabled':'disabled'}}:{});
    }
    if(!res.ok)throw new GradeError(`${provider}:${model} ${res.status}`);
+   let completed=false;
    for await(const data of sseLines(res)){
-    const ev=JSON.parse(data) as {choices?:{delta?:{content?:string;reasoning_content?:string}}[]};
+    const ev=JSON.parse(data) as {error?:unknown;choices?:{finish_reason?:string;delta?:{content?:string;reasoning_content?:string}}[]};
+    if(ev.error)throw new GradeError("provider error");
+    if(ev.choices?.[0]?.finish_reason==="stop")completed=true;
     const d=ev.choices?.[0]?.delta;if(d?.reasoning_content)think(d.reasoning_content);const delta=d?.content;
     if(delta)emit(delta);
    }
+   if(opts.requireComplete&&!completed)throw new GradeError("incomplete answer");
   }
   if(!text)throw new GradeError(`${provider}:${model} empty`);
   return text;
@@ -302,43 +312,60 @@ const resolveModelLabel=(cand:{provider:AiProviderId;model:string;thinking?:bool
  return `${base}@${lv}`;
 };
 
-export async function gradeStream(items:GradeItem[],onText:(t:string)=>void,onReset:()=>void,custom?:RuntimeAiConfig,gradeModel?:GradeModelId,onThink?:(t:string)=>void,signal?:AbortSignal,thinkingLevel?:ThinkingLevel):Promise<{results:GradeResult[];model:string}>{
+export async function gradeStream(items:GradeItem[],onText:(t:string)=>void,onReset:()=>void,custom?:RuntimeAiConfig,gradeModel?:GradeModelId,onThink?:(t:string)=>void,signal?:AbortSignal,thinkingLevel?:ThinkingLevel,userId?:string):Promise<{results:GradeResult[];model:string;cached?:boolean}>{
  const lv=parseThinkingLevel(thinkingLevel);
  const gm=parseGradeModel(gradeModel);
- const promptText=buildGradeUserPrompt(items);
  const candidates=resolveGradeRuntime(custom,gradeModel);if(!candidates.length)throw new GradeError('missing key');
  const isCustom=Boolean(custom?.isCustom&&custom.apiKey);
- const cacheKey=!isCustom?'grade:'+(await sha256Hex([gm,lv,promptText])):'';
- if(cacheKey){
-  const hit=await readPromptCache<{results:GradeResult[]}>(cacheKey);
-  if(hit?.payload?.results?.length){
-   onText(JSON.stringify({results:hit.payload.results}));
-   return {results:hit.payload.results,model:hit.model};
-  }
+ const cacheNs=isCustom?(userId?`u:${userId}:${custom!.provider}/${custom!.model?.trim()||''}:${lv}`:''):`site:${gm}:${lv}`;
+ const itemKeys=cacheNs
+  ?await Promise.all(items.map(it=>sha256Hex([cacheNs,String(lv),buildGradeUserPrompt([it])]).then(h=>'grade-v2:'+h)))
+  :items.map(()=>'');
+ const cachedEntries=cacheNs
+  ?await Promise.all(itemKeys.map(k=>k?readPromptCache<{result:GradeResult}>(k):Promise.resolve(null)))
+  :items.map(()=>null);
+ const hitCount=cachedEntries.filter(x=>Boolean(x?.payload?.result)).length;
+ if(hitCount===items.length&&items.length>0){
+  const results=items.map((it,i)=>({...cachedEntries[i]!.payload.result,id:it.id,max:it.max}));
+  const model=cachedEntries[0]!.model;
+  onText(JSON.stringify({results}));
+  return {results,model,cached:true};
  }
+ const missIndices=items.map((_,i)=>i).filter(i=>!cachedEntries[i]?.payload?.result);
+ const missItems=missIndices.map(i=>items[i]);
+ const promptText=buildGradeUserPrompt(missItems);
  let last:unknown;
  for(const cand of candidates){if(signal?.aborted)throw last instanceof Error?last:new GradeError('aborted');let wrote=false;
   try{
    const text=await runProviderStream(cand.provider,cand.model,cand.key,GRADE_SYSTEM_PROMPT,[{role:'user',content:promptText}],0.2,true,cand.maxTokens??8192,t=>{wrote=true;onText(t)},{thinking:cand.thinking,thinkingLevel:lv,onThink:t=>{wrote=true;onThink?.(t)},signal});
-   const normalized=parseAndNormalizeGradeResults(items,text);
+   const missNormalized=parseAndNormalizeGradeResults(missItems,text);
    const modelLabel=resolveModelLabel(cand,lv,custom);
-   if(cacheKey)await writePromptCache(cacheKey,'grade',modelLabel,{results:normalized},24*3600_000);
-   return {results:normalized,model:modelLabel};
+   if(cacheNs){
+    await Promise.all(missIndices.map((origIdx,pos)=>{
+     const k=itemKeys[origIdx];
+     return k?writePromptCache(k,'grade-v2',modelLabel,{result:missNormalized[pos]},7*24*3600_000):Promise.resolve();
+    }));
+   }
+   const missMap=new Map<number,GradeResult>();
+   missIndices.forEach((origIdx,pos)=>{missMap.set(origIdx,missNormalized[pos])});
+   const results=items.map((it,i)=>cachedEntries[i]?.payload?.result?{...cachedEntries[i]!.payload.result,id:it.id,max:it.max}:missMap.get(i)!);
+   return {results,model:modelLabel,cached:false};
   }catch(e){last=e;if(signal?.aborted)throw e;if(wrote)onReset()}}
  throw last instanceof Error?last:new GradeError('grading failed')}
 
-export async function standardAnswerStream(item:GradeItem,onText:(t:string)=>void,onReset:()=>void,custom?:RuntimeAiConfig,gradeModel?:GradeModelId,onThink?:(t:string)=>void,signal?:AbortSignal,thinkingLevel?:ThinkingLevel):Promise<{text:string;model:string}>{
+export async function standardAnswerStream(item:GradeItem,onText:(t:string)=>void,onReset:()=>void,custom?:RuntimeAiConfig,gradeModel?:GradeModelId,onThink?:(t:string)=>void,signal?:AbortSignal,thinkingLevel?:ThinkingLevel,userId?:string):Promise<{text:string;model:string;cached?:boolean}>{
  const lv=parseThinkingLevel(thinkingLevel);
  const gm=parseGradeModel(gradeModel);
  const promptText=buildStandardUserPrompt(item);
  const candidates=resolveGradeRuntime(custom,gradeModel);if(!candidates.length)throw new GradeError('missing key');
  const isCustom=Boolean(custom?.isCustom&&custom.apiKey);
- const cacheKey=!isCustom?'std:'+(await sha256Hex([gm,lv,promptText])):'';
+ const cacheNs=isCustom?(userId?`u:${userId}:${custom!.provider}/${custom!.model?.trim()||''}:${lv}`:''):`site:${gm}:${lv}`;
+ const cacheKey=cacheNs?'std-v2:'+(await sha256Hex([cacheNs,String(lv),promptText])):'';
  if(cacheKey){
   const hit=await readPromptCache<{text:string}>(cacheKey);
   if(hit?.payload?.text){
    onText(hit.payload.text);
-   return {text:hit.payload.text,model:hit.model};
+   return {text:hit.payload.text,model:hit.model,cached:true};
   }
  }
  let last:unknown;
@@ -347,21 +374,44 @@ export async function standardAnswerStream(item:GradeItem,onText:(t:string)=>voi
    const text=await runProviderStream(cand.provider,cand.model,cand.key,STANDARD_SYSTEM_PROMPT,[{role:'user',content:promptText}],0.35,false,cand.maxTokens??8192,t=>{wrote=true;onText(t)},{thinking:cand.thinking,thinkingLevel:lv,onThink:t=>{wrote=true;onThink?.(t)},signal});
    const clean=text.trim();
    const modelLabel=resolveModelLabel(cand,lv,custom);
-   if(cacheKey&&clean)await writePromptCache(cacheKey,'standard',modelLabel,{text:clean},7*24*3600_000);
-   return {text:clean,model:modelLabel};
+   if(cacheKey&&clean)await writePromptCache(cacheKey,'standard-v2',modelLabel,{text:clean},7*24*3600_000);
+   return {text:clean,model:modelLabel,cached:false};
   }catch(e){last=e;if(signal?.aborted)throw e;if(wrote)onReset()}}
  throw last instanceof Error?last:new GradeError('standard answer failed')}
 
 export async function tutorStream(context:TutorContext,messages:TutorMessage[],onText:(t:string)=>void,onReset:()=>void,custom?:RuntimeAiConfig,siteModel?:string,onThink?:(t:string)=>void,found='',onModel?:(model:string)=>void,signal?:AbortSignal,thinkingLevel?:ThinkingLevel){
  const lv=parseThinkingLevel(thinkingLevel);
  const {system:sys,messages:chatMsgs}=buildTutorPrompts(context,messages,found);
- const candidates=resolveRuntime(custom,messages.some(m=>m.images?.length),siteModel);
- let last:unknown;
- for(const cand of candidates){if(signal?.aborted)throw last instanceof Error?last:new GradeError('aborted');let wrote=false;const modelLabel=resolveModelLabel(cand,lv,custom);onModel?.(modelLabel);
+ const vision=messages.some(m=>m.images?.length);
+ const automatic=!custom&&(!siteModel||siteModel==='auto');
+ const routers=vision||custom?['deepseek-flash']:['deepseek-flash','deepseek-v4-pro'];
+ let route:ReturnType<typeof parseTutorRoute>|undefined;
+ for(const id of routers){
+  signal?.throwIfAborted();
+  const [c]=resolveRuntime(custom,vision,id);
   try{
-   await runProviderStream(cand.provider,cand.model,cand.key,sys,chatMsgs,0.5,false,cand.maxTokens,t=>{wrote=true;onText(t)},{thinking:cand.thinking,thinkingLevel:lv,onThink:t=>{wrote=true;onThink?.(t)},signal});
+   const decision=await runProviderStream(c.provider,c.model,c.key,TUTOR_ROUTER,
+    [{role:'user',content:JSON.stringify({context,conversation:messages.map(m=>({role:m.role,text:m.text}))}),images:messages.flatMap(m=>m.images??[])}],
+    0,true,512,()=>{},{thinking:false,signal,requireComplete:true});
+   route=parseTutorRoute(decision);
+   break;
+  }catch(error){if(signal?.aborted||id===routers[routers.length-1])throw error}
+ }
+ if(!route)throw new GradeError('routing failed');
+ if(route==='deny'){onText(TUTOR_REFUSAL);return '范围检查'}
+ const fast='deepseek-flash',deep=vision?'deepseek-flash-think':'deepseek-v4-pro';
+ const ids=automatic?(route==='hard'?[deep,fast]:[fast,deep]):[siteModel];
+ const candidates=ids.flatMap(id=>resolveRuntime(custom,vision,id));
+ let last:unknown;
+ for(const cand of candidates){if(signal?.aborted)throw last instanceof Error?last:new GradeError('aborted');const modelLabel=resolveModelLabel(cand,lv,custom);onModel?.(modelLabel);
+  try{
+   let thoughts="";
+   const answer=await runProviderStream(cand.provider,cand.model,cand.key,sys,chatMsgs,0.5,false,cand.maxTokens,()=>{},{thinking:cand.thinking,thinkingLevel:lv,onThink:delta=>{thoughts+=delta},signal,requireComplete:true});
+   if(!answer.trim())throw new GradeError("empty answer");
+   if(thoughts)onThink?.(thoughts);
+   onText(answer);
    return modelLabel;
-  }catch(e){last=e;if(signal?.aborted)throw e;if(wrote)onReset()}}
+  }catch(e){last=e;if(signal?.aborted)throw e}}
  throw last instanceof Error?last:new GradeError('tutor failed')}
 
 const questionSystem=`你是资深技术面试官，帮学生整理面试题。根据学生给的材料（面经、岗位要求、知识点或笔记）出题：

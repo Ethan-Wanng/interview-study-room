@@ -31,6 +31,7 @@ import type {
  JdQuestionItem,
  JdReferenceResume,
  JdResearchReport,
+ JdResumeGapItem,
  JdResumeProject,
  JdResumeSkillGroup,
  JdRoadmapStep,
@@ -607,6 +608,142 @@ export function buildJdResumeInput(opts: {
   qTitles ? `【重点考察面试题】\n${qTitles}` : '',
   opts.source ? `【原始${opts.kind === 'experience' ? '面经' : '岗位 JD'}】\n${opts.source.slice(0, 6000)}` : '',
   '【任务】请基于以上 JD 深度调研报告生成包含「个人定位」「专业技术栈」与「核心项目经历」的高匹配度参考简历，直接输出 JSON。',
+ ]
+  .filter(Boolean)
+  .join('\n\n');
+}
+
+let cachedResumeRewritePrompt: string | null = null;
+export function getJdResumeRewriteSystemPrompt(): string {
+ if (cachedResumeRewritePrompt) return cachedResumeRewritePrompt;
+ cachedResumeRewritePrompt = `你是大厂资深技术招聘负责人与简历辅导教练。当前任务：【对照目标岗位 JD 深度调研报告，对候选人的「真实个人简历」进行差距诊断与 STAR 专业改写】。
+
+铁律（必须严格遵守）：
+1. **严禁凭空编造任何候选人未做过的项目、公司、职责或虚假量化数字**：100% 基于候选人提供的真实简历原文进行提炼、补强机制表达与结构重组；如果原简历某项目缺少性能/业务指标数字，必须在 \`results\` 中保留真实事实并用明确占位符标注 **\`[待填真实数据：如峰值 QPS / P99 延迟降幅 / 准确率提升]\`**，绝不编造虚假数字。
+2. \`mode\` 固定为 \`"rewrite"\`；\`matchScore\` 为 0–100 整数，客观评估当前真实简历与目标岗位 JD 的匹配度。
+3. \`gaps\`（3–6 条）：对照报告 \`dimensions\`（按 P0 → P1 排序）和 \`traps\` 逐项诊断候选人真实简历的匹配状态：
+   - \`requirement\`：岗位核心要求短名称（≤ 28 字）
+   - \`status\`：\`"matched"\`（已明确体现）| \`"partial"\`（有基础但表达浅/缺量化）| \`"missing"\`（简历未覆盖的硬门槛）
+   - \`advice\`：直接可执行的补强建议或面试防坑提示（≤ 90 字）
+4. \`techStack\`（3–5 组）：基于候选人真实使用过的技术栈重组排序（优先突出 JD P0 技术），每条写清「底层机制 + 真实落地场景」，不得虚构候选人完全没提过的冷门中间件。
+5. \`projects\`（2–4 个，对应候选人真实项目经历）：
+   - \`name\`、\`role\`、\`period\`、\`stack\`：忠实还原候选人真实项目信息
+   - \`beforeSummary\`：一句话诊断原简历该项目的表述短板（≤ 70 字，如“只罗列了增删改查功能，缺少并发安全与性能瓶颈拆解”）
+   - \`background\`：提炼真实业务场景与核心技术痛点（60–140 字）
+   - \`actions\`：3–5 条用 STAR 法则重构的工程动作，把“做了某功能”深化为具体设计方案、并发/一致性/异常兜底与工程权衡（每条 45–120 字）
+   - \`results\`：2–3 条成果；有真实数据的保留原值，缺失指标用 \`[待填真实数据：...]\` 明确提示候选人补全
+   - \`interviewTips\`：2–3 条针对该真实项目最易被面试官深挖的追问与防露馅抓手
+6. 严禁调用任何工具、执行命令或读写文件；直接输出**一个合法 JSON 对象**（用 \`\`\`json 和 \`\`\` 包裹，不要在代码块外写其他解释文字），使用简体中文。
+
+\`\`\`json
+{
+  "mode": "rewrite",
+  "matchScore": 72,
+  "gaps": [
+    {
+      "requirement": "高并发缓存与一致性保障",
+      "status": "partial",
+      "advice": "原简历提到了 Redis 缓存，但未写明击穿防重与主从切换兜底方案"
+    }
+  ],
+  "targetRole": "目标岗位名称（25字内）",
+  "positioning": "2-3 句基于候选人真实背景重构的个人定位与核心优势总结",
+  "techStack": [
+    {
+      "category": "技术栈分组名（16字内）",
+      "items": ["基于真实经历提炼的技能机制与应用场景"]
+    }
+  ],
+  "projects": [
+    {
+      "name": "候选人真实项目名称",
+      "role": "实际担任角色",
+      "period": "项目时间",
+      "stack": ["Go", "MySQL", "Redis"],
+      "beforeSummary": "原简历该段存在的问题（70字内）",
+      "background": "改写后的业务背景与痛点（60-140字）",
+      "actions": ["STAR 改写动作1", "STAR 改写动作2", "STAR 改写动作3"],
+      "results": ["原简历已有指标或 [待填真实数据：如 P99 延迟从 Xms 降至 Yms]"],
+      "interviewTips": ["针对该真实项目的深挖追问1", "针对该真实项目的深挖追问2"]
+    }
+  ]
+}
+\`\`\``;
+ return cachedResumeRewritePrompt;
+}
+
+export function buildJdResumeRewriteInput(opts: {
+ kind: JdInputKind;
+ source: string;
+ report: JdResearchReport;
+ userResume: string;
+}): string {
+ const r = opts.report;
+ const dims = r.dimensions.map(d => `- [${d.priority} · ${d.weight}%] ${d.name}：${d.focus}`).join('\n');
+ const traps = r.traps.map((t, i) => `${i + 1}. ${t}`).join('\n');
+ return [
+  `【目标岗位】${r.roleTitle}（${[r.inferredLevel, r.companyStyle].filter(Boolean).join(' · ')}）`,
+  r.summary ? `【岗位核心结论】${r.summary}` : '',
+  dims ? `【岗位核心考点权重】\n${dims}` : '',
+  traps ? `【需重点防坑的考察点】\n${traps}` : '',
+  opts.source ? `【原始${opts.kind === 'experience' ? '面经' : '岗位 JD'}】\n${opts.source.slice(0, 4000)}` : '',
+  `【候选人真实个人简历原文（严禁编造原文未提及的项目与虚假数字）】\n${opts.userResume.slice(0, 10_000)}`,
+  '【任务】请严格基于候选人真实简历对照目标岗位 JD 进行差距诊断（matchScore + gaps）与 STAR 改写（保留真实数据、缺失指标标注 [待填真实数据：...]），直接输出 JSON。',
+ ]
+  .filter(Boolean)
+  .join('\n\n');
+}
+
+let cachedSingleProjectRewritePrompt: string | null = null;
+export function getJdSingleProjectRewriteSystemPrompt(): string {
+ if (cachedSingleProjectRewritePrompt) return cachedSingleProjectRewritePrompt;
+ cachedSingleProjectRewritePrompt = `你是大厂资深技术面试官与简历辅导教练。当前任务：【对照目标岗位 JD 调研报告，对参考简历中的单个核心项目经历进行深度重构与定向强化】。
+
+严格规则：
+1. 仅针对这一个项目做 STAR 深度精修（贴合 JD \`P0/P1\` 考点、补充关键工程机制、并发/一致性/异常兜底权衡与面试追问应答抓手）。
+2. **严禁凭空编造虚假量化数字或候选人未做过的基础设施**：若原本缺少量化数字或指标，保留真实事实并用 \`[待填真实数据：如峰值 QPS / P99 延迟 / 错误率降幅]\` 占位提示候选人自行补填。
+3. 严禁调用任何工具、执行命令或读写文件；直接输出**一个合法 JSON 对象**（用 \`\`\`json 和 \`\`\` 包裹），使用简体中文。
+
+\`\`\`json
+{
+  "name": "项目名称",
+  "role": "担任角色",
+  "period": "项目时间",
+  "stack": ["Go", "MySQL", "Redis"],
+  "beforeSummary": "一句话诊断本次主要优化了什么短板（70字内，选填）",
+  "background": "精炼后的业务场景、数据规模与核心技术痛点（60-140字）",
+  "actions": ["STAR 工程动作1", "STAR 工程动作2", "STAR 工程动作3"],
+  "results": ["量化成果或 [待填真实数据：...]", "量化成果2"],
+  "interviewTips": ["面试官最可能追问的点与防守思路1", "追问点2"]
+}
+\`\`\``;
+ return cachedSingleProjectRewritePrompt;
+}
+
+export function buildJdSingleProjectRewriteInput(opts: {
+ kind: JdInputKind;
+ source: string;
+ report: JdResearchReport;
+ project: JdResumeProject;
+ projIdx: number;
+ projectNote?: string;
+}): string {
+ const r = opts.report;
+ const p = opts.project;
+ const dims = r.dimensions.map(d => `- [${d.priority} · ${d.weight}%] ${d.name}：${d.focus}`).join('\n');
+ const traps = r.traps.map((t, i) => `${i + 1}. ${t}`).join('\n');
+ return [
+  `【目标岗位】${r.roleTitle}（${[r.inferredLevel, r.companyStyle].filter(Boolean).join(' · ')}）`,
+  dims ? `【岗位核心考点】\n${dims}` : '',
+  traps ? `【需规避高频坑点】\n${traps}` : '',
+  `【待重写项目 #${opts.projIdx + 1}】${p.name}（${[p.role, p.period].filter(Boolean).join(' · ')}）`,
+  p.stack.length ? `当前技术栈：${p.stack.join(' / ')}` : '',
+  p.background ? `当前背景：${p.background}` : '',
+  p.actions.length ? `当前核心工作：\n${p.actions.map((a, i) => `${i + 1}. ${a}`).join('\n')}` : '',
+  p.results.length ? `当前量化成果：\n${p.results.map((x, i) => `${i + 1}. ${x}`).join('\n')}` : '',
+  opts.projectNote?.trim() ? `【候选人补充事实与本次改写重点】\n${opts.projectNote.trim().slice(0, 1500)}` : '',
+  opts.source ? `【原始${opts.kind === 'experience' ? '面经' : '岗位 JD'}摘录】\n${opts.source.slice(0, 2200)}` : '',
+  '【任务】请输出精修后的单个项目 JSON（保持真实、缺失数据保留 [待填真实数据：...] 提示）。',
  ]
   .filter(Boolean)
   .join('\n\n');
@@ -1374,11 +1511,122 @@ export function parseJdProjectDrill(rawText: string, projIdx: number): JdProject
  return parseProjectDrillObject(candidate, projIdx);
 }
 
-export function parseResumeObject(rawObj: unknown, fallbackRoleTitle?: string): JdReferenceResume | null {
+function parseProjectObject(p: unknown, pIdx: number): JdResumeProject | null {
+ if (!p || typeof p !== 'object') return null;
+ const po = p as Record<string, unknown>;
+ const name = str(po.name, 80);
+ const role = str(po.role, 40) || '核心研发';
+ const period = str(po.period, 32) || undefined;
+ const beforeSummary = str(po.beforeSummary, 200) || undefined;
+ const stack = Array.isArray(po.stack)
+  ? po.stack
+     .slice(0, 12)
+     .map(x => str(x, 40))
+     .filter(Boolean)
+  : [];
+ const background = str(po.background, 400);
+ const actions = Array.isArray(po.actions)
+  ? po.actions
+     .slice(0, 8)
+     .map(x => str(x, 300))
+     .filter(Boolean)
+  : [];
+ const results = Array.isArray(po.results)
+  ? po.results
+     .slice(0, 6)
+     .map(x => str(x, 240))
+     .filter(Boolean)
+  : [];
+ const interviewTips = Array.isArray(po.interviewTips)
+  ? po.interviewTips
+     .slice(0, 6)
+     .map(x => str(x, 240))
+     .filter(Boolean)
+  : [];
+ const drill = po.drill ? parseProjectDrillObject(po.drill, pIdx) : null;
+ if (!name || !actions.length) return null;
+ return {
+  name,
+  role,
+  ...(period ? { period } : {}),
+  stack,
+  ...(beforeSummary ? { beforeSummary } : {}),
+  background,
+  actions,
+  results,
+  ...(interviewTips.length ? { interviewTips } : {}),
+  ...(drill ? { drill } : {}),
+ };
+}
+
+export function parseJdSingleResumeProject(
+ rawText: string,
+ projIdx = 0,
+ fallbackProject?: JdResumeProject,
+): JdResumeProject | null {
+ const jsonText = extractJsonText(rawText);
+ if (!jsonText) return null;
+ const parsed = safeParseJson(jsonText);
+ if (!parsed || typeof parsed !== 'object') return null;
+ const obj = parsed as Record<string, unknown>;
+ const candidate = obj.project && typeof obj.project === 'object' ? obj.project : obj;
+ const proj = parseProjectObject(candidate, projIdx);
+ if (!proj) return null;
+ if (!proj.drill && fallbackProject?.drill) {
+  proj.drill = fallbackProject.drill;
+ }
+ return proj;
+}
+
+const DEBUG_GAP_RE = /(排障|死锁|慢查询|并发|竞态|内存泄漏|连接池|协程|goroutine|索引|回表|race|deadlock)/i;
+
+export function parseResumeObject(
+ rawObj: unknown,
+ fallbackRoleTitle?: string,
+ forcedMode?: 'rewrite' | 'template',
+): JdReferenceResume | null {
  if (!rawObj || typeof rawObj !== 'object') return null;
  const obj = rawObj as Record<string, unknown>;
+ const { validLinks } = getCatalog();
  const targetRole = str(obj.targetRole, 80) || str(fallbackRoleTitle, 80) || '目标岗位';
  const positioning = str(obj.positioning, 600);
+ const mode: 'rewrite' | 'template' | undefined =
+  forcedMode ?? (obj.mode === 'rewrite' ? 'rewrite' : obj.mode === 'template' ? 'template' : undefined);
+ const rawMatch = Number(obj.matchScore);
+ const matchScore = Number.isFinite(rawMatch) ? Math.max(0, Math.min(100, Math.round(rawMatch))) : undefined;
+ const gaps: JdResumeGapItem[] = Array.isArray(obj.gaps)
+  ? obj.gaps
+     .slice(0, 8)
+     .map((item): JdResumeGapItem | null => {
+      if (!item || typeof item !== 'object') return null;
+      const g = item as Record<string, unknown>;
+      const requirement = str(g.requirement, 80);
+      const advice = str(g.advice, 240);
+      if (!requirement || !advice) return null;
+      const rawStatus = str(g.status, 16).toLowerCase();
+      const status: JdResumeGapItem['status'] =
+       rawStatus === 'matched' || rawStatus === 'missing' ? rawStatus : 'partial';
+      let siteLinks: JdSiteLink[] = [];
+      if (status !== 'matched') {
+       const enriched = enrichStepLinks(requirement, [advice], [], validLinks).slice(0, 2);
+       siteLinks = [...enriched];
+       if (
+        DEBUG_GAP_RE.test(`${requirement} ${advice}`) &&
+        !siteLinks.some(l => l.href === '/interview/debug-lab')
+       ) {
+        if (siteLinks.length >= 2) siteLinks.pop();
+        siteLinks.push({ label: '线上故障排障沙盒', href: '/interview/debug-lab' });
+       }
+      }
+      return {
+       requirement,
+       status,
+       advice,
+       ...(siteLinks.length ? { siteLinks } : {}),
+      };
+     })
+     .filter((x): x is JdResumeGapItem => x !== null)
+  : [];
 
  const techStack: JdResumeSkillGroup[] = Array.isArray(obj.techStack)
   ? obj.techStack
@@ -1402,56 +1650,15 @@ export function parseResumeObject(rawObj: unknown, fallbackRoleTitle?: string): 
  const projects: JdResumeProject[] = Array.isArray(obj.projects)
   ? obj.projects
      .slice(0, 5)
-     .map((p, pIdx): JdResumeProject | null => {
-      if (!p || typeof p !== 'object') return null;
-      const po = p as Record<string, unknown>;
-      const name = str(po.name, 80);
-      const role = str(po.role, 40) || '核心研发';
-      const period = str(po.period, 32) || undefined;
-      const stack = Array.isArray(po.stack)
-       ? po.stack
-          .slice(0, 12)
-          .map(x => str(x, 40))
-          .filter(Boolean)
-       : [];
-      const background = str(po.background, 400);
-      const actions = Array.isArray(po.actions)
-       ? po.actions
-          .slice(0, 8)
-          .map(x => str(x, 300))
-          .filter(Boolean)
-       : [];
-      const results = Array.isArray(po.results)
-       ? po.results
-          .slice(0, 6)
-          .map(x => str(x, 240))
-          .filter(Boolean)
-       : [];
-      const interviewTips = Array.isArray(po.interviewTips)
-       ? po.interviewTips
-          .slice(0, 6)
-          .map(x => str(x, 240))
-          .filter(Boolean)
-       : [];
-      const drill = po.drill ? parseProjectDrillObject(po.drill, pIdx) : null;
-      if (!name || !actions.length) return null;
-      return {
-       name,
-       role,
-       ...(period ? { period } : {}),
-       stack,
-       background,
-       actions,
-       results,
-       ...(interviewTips.length ? { interviewTips } : {}),
-       ...(drill ? { drill } : {}),
-      };
-     })
+     .map((p, pIdx) => parseProjectObject(p, pIdx))
      .filter((x): x is JdResumeProject => x !== null)
   : [];
 
  if (!techStack.length || !projects.length) return null;
  return {
+  ...(mode ? { mode } : {}),
+  ...(matchScore !== undefined ? { matchScore } : {}),
+  ...(gaps.length ? { gaps } : {}),
   targetRole,
   positioning,
   techStack,
@@ -1459,14 +1666,30 @@ export function parseResumeObject(rawObj: unknown, fallbackRoleTitle?: string): 
  };
 }
 
-export function parseJdReferenceResume(rawText: string, fallbackRoleTitle?: string): JdReferenceResume | null {
+export function parseJdReferenceResume(
+ rawText: string,
+ fallbackRoleTitle?: string,
+ forcedMode?: 'rewrite' | 'template',
+ library: readonly JdResumeProject[] = [],
+): JdReferenceResume | null {
  const jsonText = extractJsonText(rawText);
  if (!jsonText) return null;
  const parsed = safeParseJson(jsonText);
  if (!parsed || typeof parsed !== 'object') return null;
  const obj = parsed as Record<string, unknown>;
  const candidate = obj.resume && typeof obj.resume === 'object' ? obj.resume : obj;
- return parseResumeObject(candidate, fallbackRoleTitle);
+ const resume=candidate as Record<string,unknown>;
+ if(Array.isArray(resume.projects)){
+  const seen=new Set<number>();
+  for(const [index,entry] of resume.projects.entries()){
+   if(!entry||typeof entry!=='object'||!('reuse' in entry))continue;
+   const ref=entry.reuse;
+   if(!Number.isInteger(ref)||!library[ref]||seen.has(ref))return null;
+   seen.add(ref);
+   resume.projects[index]=library[ref];
+  }
+ }
+ return parseResumeObject(candidate, fallbackRoleTitle, forcedMode);
 }
 
 export function parseAndEnrichJdReport(rawText: string): JdResearchReport | null {

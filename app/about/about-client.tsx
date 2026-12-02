@@ -4,7 +4,6 @@ import './about.css';
 import {ArrowRight,BookOpen,Calendar,Code2,Cpu,GraduationCap,HeartHandshake,History,Layers,Sparkles,User} from 'lucide-react';
 import SiteHeader from '../components/site-header';
 import {PROJECT_STARTED} from '@/lib/project';
-import TitleTip from '../components/title-tip';
 import {useI18n} from '../components/i18n';
 
 export type AboutStats={
@@ -123,18 +122,14 @@ export default function AboutClient({
    <main className="ab-main">
     <section className="ai-card ab-hero">
      <div className="ai-title">
-      <span className="eyebrow">ABOUT PROJECT</span>
       <h1>
        {L('关于「面试自习室」','About Interview Study Room')}
-       <TitleTip>
-        <p>{L('这里记录了这个项目的诞生缘起、起始日期、设计理念与一路演进的功能里程碑。','Learn about why we built this project, when it started, and its evolution milestones.')}</p>
-       </TitleTip>
       </h1>
      </div>
      <p className="ab-hero-lead">
       {L(
-       '「面试自习室」（Interview Study Room）是一个从 2026 年 9 月 11 日开始编写的全栈学习与面试复习网站。它最初诞生于“把一份静态面试题文档变成真正能每天学、按遗忘规律复习的小工具”的念头，如今已经成长为覆盖多学科闯关（含 Rust 与 Python 全 15 关）、动画课堂、答题断点续答、AI 批注阅卷、六语言（含 MySQL）代码操场、全站代码就地运行、仿真笔记本与学友故事的完整自习空间。',
-       'Interview Study Room is a full-stack study and interview prep platform started on September 11, 2026. Born from the wish to turn static interview notes into an active spaced-repetition tool, it has grown into a multi-subject workspace with full Rust & Python tracks, animations, quiz save/resume, AI grading, a 6-language playground (including MySQL), inline code execution, interactive notebooks, and learner stories.'
+       '「面试自习室」（Interview Study Room）是一个从 2026 年 9 月 11 日开始编写的全栈学习与面试复习网站。它最初诞生于“把一份静态面试题文档变成真正能每天学、按遗忘规律复习的小工具”的念头，现在，不同 JD 的参考简历可以复用已有项目，智能客服沙盒可以用模拟订单演练售后问答。网站也已成长为覆盖多学科闯关（含 Rust 与 Python 全 15 关）、动画课堂、答题断点续答、AI 批注阅卷、六语言（含 MySQL）代码操场、全站代码就地运行、仿真笔记本与学友故事的完整自习空间。',
+       'Interview Study Room is a full-stack study and interview prep platform started on September 11, 2026. Born from the wish to turn static interview notes into an active spaced-repetition tool, it now supports reusing resume projects across job descriptions and practicing customer support with simulated orders. It has grown into a multi-subject workspace with full Rust & Python tracks, animations, quiz save/resume, AI grading, a 6-language playground (including MySQL), inline code execution, interactive notebooks, and learner stories.'
       )}
      </p>
      <div className="ab-meta-row">

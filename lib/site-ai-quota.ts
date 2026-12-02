@@ -193,7 +193,13 @@ export async function consumeSiteAiQuota(
    refund,
   };
  } catch {
-  return { ok: true, remaining: 1, limit: SITE_AI_LIMITS[provider].userDaily, refund: async () => {} };
+  await rollback().catch(() => {});
+  return {
+   ok: false,
+   status: 429,
+   error: 'quota',
+   message: '配额校验繁忙，请稍后重试，或切换本地客户端 / 专属 API Key。',
+  };
  }
 }
 

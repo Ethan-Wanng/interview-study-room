@@ -64,7 +64,7 @@ export function tutorModelBadge(model:string|undefined,lang:'zh'|'en'='zh'):stri
 }
 // 流式事件（NDJSON，每行一个事件）：start 已连上；model 当前尝试的模型；delta 新写出的文字；reset 换模型重试，清掉已收到的文字；done 写完；error 失败（这次不扣次数）。
 // think：模型思考过程里新写出的文字（只有开了思考模式的模型才有）。
-export type TutorEvent={t:'start'}|{t:'model';model:string}|{t:'think';text:string}|{t:'delta';text:string}|{t:'reset'}|{t:'done';remaining:number;model?:string}|{t:'error';message:string};
+export type TutorEvent={t:'start'}|{t:'ping'}|{t:'model';model:string}|{t:'think';text:string}|{t:'delta';text:string}|{t:'reset'}|{t:'done';remaining:number;model?:string}|{t:'error';message:string};
 
 // 每日额度：每发一条消息算一次（动手练习、提示、讲解、AI 出题与全站站点 DeepSeek 共用每日 50 次）。
 export const TUTOR_QUOTA={guest:5,user:50} as const;

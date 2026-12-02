@@ -3,8 +3,9 @@ import {useEffect,useMemo,useRef,useState} from 'react';
 import {BookOpen,Check,ChevronDown,ChevronUp,Eye,EyeOff,PenLine,RotateCcw,Shuffle,Sparkles,Square} from 'lucide-react';
 import CardSideNav from '../components/card-side-nav';
 import {useI18n} from '../components/i18n';
-import TitleTip,{TitleGear} from '../components/title-tip';
+import {TitleGear} from '../components/title-tip';
 import KeywordText,{EnWords,findTerms,termDefinition} from '../components/keyword-text';
+import {termInText} from '@/lib/term-matcher';
 import VoiceButton from '../components/voice-input';
 import AddToNoteButton from '../components/add-to-note';
 import {glossary} from '@/content/glossary';
@@ -29,6 +30,21 @@ const SYNONYM_MAP:Record<string,string>={
  'context window':'上下文窗口',
  'Function Calling':'工具调用',
  'Model Context Protocol':'MCP',
+ '复合索引':'联合索引',
+ '数据库连接池':'连接池',
+ 'Next-Key Lock':'临键锁',
+ '2PC':'两阶段提交',
+ 'Hydration':'水合',
+ 'System Prompt':'系统提示词',
+ 'Zero-shot':'零样本',
+ 'MHA':'多头注意力',
+ 'Perplexity':'困惑度',
+ 'Rerank':'重排序',
+ 'Faithfulness':'忠实度',
+ 'Multi-Agent':'多智能体',
+ 'TDZ':'暂时性死区',
+ '向量化':'Embedding',
+ '堆内存':'堆',
  ...glossaryAliases,
 };
 const DISPLAY_TITLE:Record<string,string>={
@@ -47,14 +63,6 @@ const termGroup=(canon:string)=>{
 };
 
 // 检查某段文本（如已有题目题干或参考答案）是否已经包含该术语或其解释，避免重复收录。
-function termInText(text:string,term:string):boolean{
- if(/^[A-Za-z0-9_.+-]+$/.test(term)){
-  const esc=term.replace(/[.*+?^${}()|[\]\\]/g,'\\$&');
-  return new RegExp(`(^|[^A-Za-z0-9_])(${esc})($|[^A-Za-z0-9_])`,'i').test(text);
- }
- return text.toLowerCase().includes(term.toLowerCase());
-}
-
 export function isTermAlreadyExplained(reference:string,def:string):boolean{
  if(!reference||!def)return false;
  const clean=(s:string)=>s.replace(/^[^：:]+[：:]\s*/,'').trim();
@@ -322,7 +330,7 @@ export default function ReciteView({items,storageKey,sourceName,backHref,onOpenS
   ...(graded?{given:(graded.answer??draft).trim().slice(0,8000),correct:graded.result.score>=0.6*graded.result.max}:draft.trim()?{given:draft.trim().slice(0,8000)}:{}),
  }:null;
   return <>
-  <div className="ai-title"><span className="eyebrow">RECITE</span><h1>{L('背题模式','Recite mode')}<TitleTip><p>{L(`简答题 ${qaTotal} · 名词 ${termTotal} · 已记住 ${done} / ${total}`,`${qaTotal} questions · ${termTotal} terms · ${done} / ${total} memorised`)}</p></TitleTip><TitleGear active={source!=='all'||kindFilter!=='all'||onlyNew||!!order} label={L('背题设置','Recite settings')}>
+  <div className="ai-title"><h1>{L('背题模式','Recite mode')}<TitleGear active={source!=='all'||kindFilter!=='all'||onlyNew||!!order} label={L('背题设置','Recite settings')}>
    <div className="rc-gear">
     <div className="rc-gear-selects">
      <select value={source} onChange={ev=>{setSource(ev.target.value);setIndex(0);setOrder(null)}} aria-label={L('选择范围','Scope')}><option value="all">{L(`全部关卡和训练（${total}）`,`Everything (${total})`)}</option>{sources.map(s=><option key={s} value={s}>{sourceName(s)}（{items.filter(x=>x.level===s).length}）</option>)}</select>

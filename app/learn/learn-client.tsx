@@ -8,11 +8,12 @@ import {useI18n} from '../components/i18n';
 import SiteHeader from '../components/site-header';
 import SpaceTabs from '../components/space-tabs';
 import {learnSpaces,learnSubjects} from './subjects';
+import {readBackendTrackProgress} from '@/content/backend-tracks';
 import {subscribeJdTaskDone} from '@/lib/jd-bg-tasks';
 
 export type JdTopicSummary={id:string;title:string;subtitle:string;total:number;running?:boolean};
 
-const subscribe=(notify:()=>void)=>{window.addEventListener('storage',notify);return()=>window.removeEventListener('storage',notify)};
+const subscribe=(notify:()=>void)=>{window.addEventListener('storage',notify);window.addEventListener('ai-journey-change',notify);return()=>{window.removeEventListener('storage',notify);window.removeEventListener('ai-journey-change',notify)}};
 const EXAM_ID=/-(?:train|stage|final|exam)(?:-\d+|\d+)?$/i;
 const passedCount=(key:string,max:number)=>{try{const raw=localStorage.getItem(key);if(!raw)return 0;const list=JSON.parse(raw).passed;if(!Array.isArray(list))return 0;return Math.min(max,list.filter((id:unknown)=>typeof id==='string'&&!EXAM_ID.test(id)).length)}catch{return 0}};
 const JD_KEY_PREFIX='jd-special-journey:v1:';
@@ -32,13 +33,25 @@ export default function LearnClient({username,jdTopics=[]}:{username:string;jdTo
  useEffect(()=>subscribeJdTaskDone(()=>{router.refresh()}),[router]);
  const progress=useSyncExternalStore(
   subscribe,
-  ()=>[...learnSubjects.map(s=>passedCount(s.storageKey+(username||'guest'),s.levels)),readJdPassed(username).join('|')].join(','),
+  ()=>[...learnSubjects.map(s=>s.id==='backend'?readBackendTrackProgress(username).done:passedCount(s.storageKey+(username||'guest'),s.levels)),readJdPassed(username).join('|')].join(','),
   ()=>'',
  );
  const parts=progress?progress.split(','):[];
  const counts=learnSubjects.map((_,i)=>Number(parts[i])||0);
  const jdPassedSet=new Set((parts[learnSubjects.length]||'').split('|').filter(Boolean));
- const [activeSpace,setActiveSpace]=useState<string|null>(null);
+ const [activeSpace,setActiveSpace]=useState<string|null>('tech');
+ useEffect(()=>{
+  try{
+   const saved=window.sessionStorage.getItem('learn-active-space');
+   if(saved==='__none__')setActiveSpace(null);
+   else if(saved)setActiveSpace(saved);
+  }catch{}
+ },[]);
+ const toggleSpace=(id:string)=>setActiveSpace(prev=>{
+  const next=prev===id?null:id;
+  try{window.sessionStorage.setItem('learn-active-space',next??'__none__')}catch{}
+  return next;
+ });
 
  const jdCounts=jdTopics.map(t=>{
   if(t.running||!t.total)return 0;
@@ -81,11 +94,9 @@ export default function LearnClient({username,jdTopics=[]}:{username:string;jdTo
   <SiteHeader active="learn" username={username}/>
   <main className="ai-main">
    <div className="ai-title">
-    <span className="eyebrow">LEARN</span>
     <h1>{L('选一门开始学习','Pick a subject to learn')}</h1>
    </div>
-   {!username&&<p className="visitor-banner">{L('游客模式 · 闯关进度只保存在当前浏览器','Guest mode · progress is saved in this browser only')}</p>}
-   <SpaceTabs items={spaceItems} active={activeSpace} onToggle={id=>setActiveSpace(p=>p===id?null:id)}>
+   <SpaceTabs items={spaceItems} active={activeSpace} onToggle={toggleSpace}>
     {current&&current.id!=='special'&&<div className="learn-subjects">
      {current.list.map(s=>{
       const n=counts[learnSubjects.indexOf(s)]??0;

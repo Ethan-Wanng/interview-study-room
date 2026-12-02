@@ -31,14 +31,6 @@ type CachedDrillPayload = {
  usage?: AiTokenUsage;
 };
 
-type CachedResumePayload = {
- resume: JdReferenceResume;
- rawText: string;
- thoughts: string;
- model: string;
- usage?: AiTokenUsage;
-};
-
 type StoredJdRecordPayload = {
  kind?: JdInputKind;
  source?: string;
@@ -127,20 +119,6 @@ async function persistProjectDrill(opts: {
   7 * 24 * 3600_000,
  );
 
- const resumeKey = `jd-resume-v1:${hashHex}`;
- const existingResumeCache = await readPromptCache<CachedResumePayload>(resumeKey);
- if (existingResumeCache?.payload) {
-  await writePromptCache(
-   resumeKey,
-   'jd-resume',
-   existingResumeCache.payload.model || opts.modelLabel,
-   {
-    ...existingResumeCache.payload,
-    resume: nextResume,
-   } satisfies CachedResumePayload,
-   7 * 24 * 3600_000,
-  );
- }
 
  return nextReport;
 }

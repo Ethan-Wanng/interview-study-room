@@ -31,6 +31,7 @@ export type PlaygroundLaunch={
  backHref?:string;
  expect?:string;
  questionId?:string;
+ syncKey?:string;
  autoRun?:boolean;
  wrapped?:boolean;
  needsAiWrap?:boolean;
@@ -139,7 +140,7 @@ export function subjectPlaygroundLang(subjectId:string,backendStack?:string):Cod
  if(subjectId==='ai')return 'python';
  if(subjectId==='frontend')return 'ts';
  if(subjectId==='backend')return 'go';
- if(subjectId==='project'||subjectId==='ai-support'){
+ if(subjectId==='project'||subjectId==='ai-support'||subjectId.startsWith('backend-')){
   if(backendStack==='go')return 'go';
   if(backendStack==='java')return 'java';
   if(backendStack==='python')return 'python';

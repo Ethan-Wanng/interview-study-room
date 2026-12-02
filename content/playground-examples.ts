@@ -17,7 +17,7 @@ export type PlaygroundLangMeta={
 
 export const PLAYGROUND_LANGS:PlaygroundLangMeta[]=[
  {id:'go',label:'Go',file:'main.go',runtime:['Go Playground (go.dev)','Go Playground (go.dev)']},
- {id:'python',label:'Python',file:'main.py',runtime:['Python 3.14 沙盒','Python 3.14 Sandbox']},
+ {id:'python',label:'Python',file:'main.py',runtime:['Python WASM 浏览器沙盒','Python WASM Sandbox']},
  {id:'java',label:'Java',file:'Main.java',runtime:['OpenJDK 21 沙盒','OpenJDK 21 Sandbox']},
  {id:'ts',label:'JS/TS',file:'main.ts',runtime:['浏览器隔离沙盒 (Web Worker)','Browser Sandbox (Web Worker)']},
  {id:'rust',label:'Rust',file:'main.rs',runtime:['Rust Playground (stable)','Rust Playground (stable)']},

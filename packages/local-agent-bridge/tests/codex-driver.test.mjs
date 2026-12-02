@@ -1,4 +1,6 @@
 import assert from 'node:assert/strict';
+import fs from 'node:fs';
+import os from 'node:os';
 import path from 'node:path';
 import test from 'node:test';
 import { fileURLToPath } from 'node:url';
@@ -18,7 +20,8 @@ test('Codex driver enforces initialize->initialized->model/list, read-only sandb
 
  const driver = new CodexAppServerDriver();
  try {
-  const sandbox = ensureEmptySandboxDir();
+  const sandbox = ensureEmptySandboxDir(undefined, 'codex');
+  assert.notEqual(sandbox, ensureEmptySandboxDir(undefined, 'antigravity'));
   const det = await driver.detect(true);
   assert.equal(det.status, 'ready');
   assert.equal(det.defaultModel, 'gpt-5-codex');
@@ -109,7 +112,47 @@ test('Codex driver enforces initialize->initialized->model/list, read-only sandb
   const authDet = await driver.detect(true);
   assert.equal(authDet.status, 'auth_required');
   assert.equal(authDet.loginHint, 'codex login');
+
+  // Soft model/list fallback: keep running with fallback model when initialize succeeded
+  process.env.MOCK_CODEX_MODE = 'model_list_flaky';
+  const flakyDet = await driver.detect(true);
+  assert.equal(flakyDet.status, 'ready');
+  assert.ok(flakyDet.models.length >= 1);
+
+  let flakyBody = '';
+  await driver.streamTurn({
+   system: 'Codex sys',
+   messages: [{ role: 'user', content: 'Hello after flaky model/list' }],
+   signal: new AbortController().signal,
+   onModel: () => {},
+   onThink: () => {},
+   onDelta: d => {
+    flakyBody += d;
+   },
+  });
+  assert.ok(JSON.parse(flakyBody).sandbox === 'read-only');
+
+  // Zombie reconnect: warm connection drops on thread/start -> auto-dispose & retry once
+  process.env.MOCK_CODEX_MODE = 'normal';
+  const crashMarker = path.join(os.tmpdir(), `mock-codex-crash-${process.pid}.flag`);
+  fs.writeFileSync(crashMarker, '1', 'utf8');
+  process.env.MOCK_CODEX_CRASH_ONCE_FILE = crashMarker;
+  await driver.detect(true);
+  let zombieBody = '';
+  await driver.streamTurn({
+   system: 'Codex sys',
+   messages: [{ role: 'user', content: 'Recover from zombie' }],
+   signal: new AbortController().signal,
+   onModel: () => {},
+   onThink: () => {},
+   onDelta: d => {
+    zombieBody += d;
+   },
+  });
+  assert.equal(fs.existsSync(crashMarker), false);
+  assert.equal(JSON.parse(zombieBody).sandbox, 'read-only');
  } finally {
+  delete process.env.MOCK_CODEX_CRASH_ONCE_FILE;
   await driver.dispose();
   if (prevCodex === undefined) delete process.env.CODEX_BIN;
   else process.env.CODEX_BIN = prevCodex;

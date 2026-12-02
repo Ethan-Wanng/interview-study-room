@@ -207,6 +207,7 @@ export class AcpStdioDriver implements LocalAgentDriver {
  private rpc: JsonRpcStdioClient | null = null;
  private connectingPromise: Promise<ModelConfigDiscovery> | null = null;
  private discovery: ModelConfigDiscovery | null = null;
+ private sandboxDir: string | undefined;
  private binaryPath: string | undefined;
  private cachedVersion: string | undefined;
  private sessionListeners = new Map<string, (update: Record<string, unknown>) => void>();
@@ -227,21 +228,22 @@ export class AcpStdioDriver implements LocalAgentDriver {
  }
 
  private async ensureConnected(): Promise<{ rpc: JsonRpcStdioClient; discovery: ModelConfigDiscovery; sandboxDir: string }> {
-  const sandboxDir = ensureEmptySandboxDir();
-  if (this.rpc && !this.rpc.isClosed() && this.discovery) {
-   return { rpc: this.rpc, discovery: this.discovery, sandboxDir };
+  if (this.rpc && !this.rpc.isClosed() && this.discovery && this.sandboxDir) {
+   return { rpc: this.rpc, discovery: this.discovery, sandboxDir: this.sandboxDir };
   }
 
   if (this.connectingPromise) {
    const discovery = await this.connectingPromise;
-   if (!this.rpc || this.rpc.isClosed()) {
+   if (!this.rpc || this.rpc.isClosed() || !this.sandboxDir) {
     throw new BridgeError('upstream_error', `${this.name} 连接意外中断`);
    }
-   return { rpc: this.rpc, discovery, sandboxDir };
+   return { rpc: this.rpc, discovery, sandboxDir: this.sandboxDir };
   }
 
   this.connectingPromise = (async () => {
    await this.dispose();
+   const sandboxDir = ensureEmptySandboxDir(undefined, this.id);
+   this.sandboxDir = sandboxDir;
    const binName = this.resolveBin();
    const resolved = resolveSafeCommand(binName, this.cfg.spawnArgs);
    if (!resolved) {
@@ -373,10 +375,10 @@ export class AcpStdioDriver implements LocalAgentDriver {
 
   try {
    const discovery = await this.connectingPromise;
-   if (!this.rpc) {
+   if (!this.rpc || !this.sandboxDir) {
     throw new BridgeError('upstream_error', `${this.name} 启动失败`);
    }
-   return { rpc: this.rpc, discovery, sandboxDir };
+   return { rpc: this.rpc, discovery, sandboxDir: this.sandboxDir };
   } finally {
    this.connectingPromise = null;
   }

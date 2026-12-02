@@ -1,6 +1,6 @@
 {
   "name": "interview-study-bridge",
-  "version": "1.0.5",
+  "version": "1.0.6",
   "description": "Local loopback bridge connecting Interview Study Room to official Antigravity, Codex, and WorkBuddy CLIs",
   "type": "module",
   "bin": {
@@ -35,9 +35,10 @@
     "access": "public"
   },
   "scripts": {
-    "build": "node ../site/node_modules/typescript/bin/tsc -p tsconfig.json",
+    "build": "node -e \"const fs=require('fs'),p=['../site/node_modules/typescript/bin/tsc','../../node_modules/typescript/bin/tsc'].find(x=>fs.existsSync(x));require('child_process').execFileSync(process.execPath,[p,'-p','tsconfig.json'],{stdio:'inherit'})\"",
     "start": "node ./bin/cli.mjs",
-    "test": "npm run build && node --test tests/*.test.mjs"
+    "test": "npm run build && node --test tests/*.test.mjs",
+    "prepublishOnly": "npm test"
   },
   "license": "MIT",
   "dependencies": {

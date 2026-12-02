@@ -306,6 +306,10 @@ html.dark{
 .settings-presets button.on{background:color-mix(in srgb,var(--primary) 18%,transparent);border-color:var(--primary);color:var(--primary)}
 .settings-glass small{font-size:12px;line-height:1.5;color:var(--quiet)}
 .settings-foot{display:flex;justify-content:space-between;align-items:center;gap:10px;flex-wrap:wrap;padding-top:4px}
+.settings-quick-links{display:flex;flex-wrap:wrap;gap:7px;padding-top:2px}
+.settings-quick-link{display:inline-flex;align-items:center;gap:5px;padding:6px 11px;border:1px solid var(--glass-border);border-radius:999px;background:var(--glass-soft-bg);color:var(--body-ink);font:inherit;font-size:12.5px;font-weight:600;text-decoration:none;cursor:pointer;transition:border-color .15s,color .15s,background .15s}
+.settings-quick-link:hover{color:var(--primary);border-color:color-mix(in srgb,var(--primary) 45%,var(--glass-border));background:var(--glass-bg)}
+.settings-quick-link svg{flex:none;color:var(--primary)}
 .settings-admin-links{display:flex;align-items:center;gap:8px;flex-wrap:wrap}
 @media(max-width:639px){
  .settings-dialog{padding:18px!important;max-height:88dvh;overflow-y:auto}

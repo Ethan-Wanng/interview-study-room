@@ -10,6 +10,7 @@ import {
   probeCommandVersion,
   resolveNodeExecutable,
   resolveSafeCommand,
+  resolveSystemProxyEnv,
 } from './sandbox.js';
 
 export type InstallProgressEvent = {
@@ -450,51 +451,67 @@ export async function launchProviderLogin(
   if (!cfg) {
     throw new BridgeError('bad_request', `不支持的客户端：${provider}`);
   }
-  const resolved = resolveSafeCommand(cfg.bin, cfg.args, opts?.configDir);
-  if (!resolved) {
-    throw new BridgeError('missing_binary', `请先安装 ${cfg.label}`);
+
+  const sandboxDir = ensureEmptySandboxDir(undefined, `${provider}-login`);
+  const sysProxy = resolveSystemProxyEnv();
+  const spawnEnv = Object.keys(sysProxy).length ? { ...sysProxy, ...process.env } : process.env;
+
+  const attemptLogin = async (args: string[], waitMs: number) => {
+    const resolved = resolveSafeCommand(cfg.bin, args, opts?.configDir);
+    if (!resolved) {
+      throw new BridgeError('missing_binary', `请先安装 ${cfg.label}`);
+    }
+    const child = spawn(resolved.command, resolved.args, {
+      cwd: sandboxDir,
+      shell: false,
+      windowsHide: true,
+      detached: process.platform !== 'win32',
+      stdio: ['ignore', 'pipe', 'pipe'],
+      env: spawnEnv,
+    });
+    const killTimer = setTimeout(() => {
+      try {
+        child.kill('SIGTERM');
+      } catch {}
+    }, 5 * 60_000);
+    if (typeof (killTimer as { unref?: () => void }).unref === 'function') {
+      (killTimer as { unref: () => void }).unref();
+    }
+    child.once('exit', () => clearTimeout(killTimer));
+    child.unref();
+
+    let output = '';
+    return new Promise<{ authUrl?: string; exitedEarly: boolean; exitCode: number | null }>(resolve => {
+      let settled = false;
+      const finish = (authUrl: string | undefined, exitedEarly: boolean, exitCode: number | null) => {
+        if (settled) return;
+        settled = true;
+        clearTimeout(timer);
+        resolve({ authUrl, exitedEarly, exitCode });
+      };
+      const inspect = (chunk: Buffer) => {
+        output += chunk.toString('utf8');
+        const m = output.match(/https:\/\/[^\s"'<>]+/i);
+        if (m?.[0]) finish(m[0].replace(/[),.;]+$/, ''), false, null);
+      };
+      child.stdout?.on('data', inspect);
+      child.stderr?.on('data', inspect);
+      child.once('exit', code => finish(undefined, true, code));
+      child.once('error', () => finish(undefined, true, 1));
+      const timer = setTimeout(() => finish(undefined, false, null), waitMs);
+    });
+  };
+
+  const first = await attemptLogin(cfg.args, 3500);
+  if (first.authUrl) {
+    return { started: true, authUrl: first.authUrl };
+  }
+  if (provider === 'codex' && first.exitedEarly && (first.exitCode ?? 1) !== 0) {
+    const deviceAttempt = await attemptLogin(['login', '--device-auth'], 3500);
+    if (deviceAttempt.authUrl) {
+      return { started: true, authUrl: deviceAttempt.authUrl };
+    }
   }
 
-  const sandboxDir = ensureEmptySandboxDir();
-  const child = spawn(resolved.command, resolved.args, {
-    cwd: sandboxDir,
-    shell: false,
-    windowsHide: true,
-    detached: process.platform !== 'win32',
-    stdio: ['ignore', 'pipe', 'pipe'],
-  });
-
-  const killTimer = setTimeout(() => {
-    try {
-      child.kill('SIGTERM');
-    } catch {}
-  }, 5 * 60_000);
-  if (typeof (killTimer as { unref?: () => void }).unref === 'function') {
-    (killTimer as { unref: () => void }).unref();
-  }
-  child.once('exit', () => clearTimeout(killTimer));
-  child.unref();
-
-  let output = '';
-  const authUrl = await new Promise<string | undefined>(resolve => {
-    let settled = false;
-    const finish = (url?: string) => {
-      if (settled) return;
-      settled = true;
-      clearTimeout(timer);
-      resolve(url);
-    };
-    const inspect = (chunk: Buffer) => {
-      output += chunk.toString('utf8');
-      const m = output.match(/https:\/\/[^\s"'<>]+/i);
-      if (m?.[0]) finish(m[0].replace(/[),.;]+$/, ''));
-    };
-    child.stdout?.on('data', inspect);
-    child.stderr?.on('data', inspect);
-    child.once('exit', () => finish(undefined));
-    child.once('error', () => finish(undefined));
-    const timer = setTimeout(() => finish(undefined), 3500);
-  });
-
-  return { started: true, ...(authUrl ? { authUrl } : {}) };
+  return { started: true };
 }

@@ -60,7 +60,7 @@ export default function AiSupportSandboxClient({username}:{username:string}){
  const {status:aiStatus}=useAiConfigStatus();
  const activeProvider=!aiStatus?.isGuest&&aiStatus?.settings?.enabled&&aiStatus.settings.hasKey
   ?`${providerMeta(aiStatus.settings.provider).badge} · ${aiStatus.settings.model}`
-  :'DeepSeek · deepseek-flash（站点默认）';
+  :L('DeepSeek · 自动选择','DeepSeek · Auto');
 
  useEffect(()=>{
   const el=logRef.current;
@@ -108,9 +108,9 @@ export default function AiSupportSandboxClient({username}:{username:string}){
   };
 
   let sent=next.slice(-20);
-  while(sent[0]?.role!=='user')sent=sent.slice(1);
+  while(sent.length&&sent[0].role!=='user')sent=sent.slice(1);
 
-  const NET=L('网络连接失败，这次没有扣次数，请重试。','Network error; no quota used.');
+  const NET=L('网络连接中断，请重试。','Connection interrupted. Please retry.');
   let res:Response;
   try{
    res=await fetch('/api/tutor',{method:'POST',headers:{'content-type':'application/json'},body:JSON.stringify({context,messages:sent}),signal:ctl.signal});

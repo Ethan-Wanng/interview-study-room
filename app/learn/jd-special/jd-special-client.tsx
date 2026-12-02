@@ -927,7 +927,7 @@ export default function JdSpecialClient({
     },
    }));
    setShowAns(true);
-   if (res.score >= 8 && !passed.has(legacyKey)) {
+   if (res.score >= 0.6 * res.max && !passed.has(legacyKey)) {
     setPassed(prev => {
      const next = new Set(prev);
      next.add(legacyKey);

@@ -3,17 +3,9 @@ import {createContext,useContext} from 'react';
 import {Volume2} from 'lucide-react';
 import {useI18n} from './i18n';
 import {sayEnglish} from './speech-drill';
-import {glossary as originalGlossary} from '@/content/glossary';
-import {glossaryAliases,englishDefinition} from '@/content/glossary.en';
-const glossary={...originalGlossary,...Object.fromEntries(Object.entries(glossaryAliases).map(([alias,key])=>[alias,originalGlossary[key]]))};
+import {findTerms,termDefinition,tokenizeGlossaryText} from '@/lib/term-matcher';
 import {Popover,PopoverContent,PopoverTrigger} from '@/components/ui/popover';
-const terms=Object.keys(glossary).sort((a,b)=>b.length-a.length),lookup=new Map(terms.map(t=>[t.toLowerCase(),t]));
-const regex=new RegExp('('+terms.map(t=>t.replace(/[.*+?^${}()|[\]\\]/g,'\\$&')).join('|')+')','gi');
-// 纯字母数字的英文术语要求两侧不是字母数字，避免在更长的单词里误匹配。
-const termAt=(chunks:string[],i:number)=>{const key=lookup.get(chunks[i].toLowerCase());if(!key)return null;if(/^[a-z0-9]+$/i.test(key)&&(/[a-z0-9_]/i.test(chunks[i-1]?.slice(-1)??'')||/[a-z0-9_]/i.test(chunks[i+1]?.slice(0,1)??'')))return null;return key};
-// 找出文本中出现的词库术语（去重，按首次出现排序），用于在答案下方列出名词解释。
-export function findTerms(...texts:string[]){const found:string[]=[];for(const text of texts){const chunks=text.split(regex);for(let i=1;i<chunks.length;i+=2){const key=termAt(chunks,i);if(key&&!found.includes(key))found.push(key)}}return found}
-export const termDefinition=(key:string,locale:string)=>locale==='en'?englishDefinition(key):glossary[key];
+export {findTerms,termDefinition};
 
 // 只有英语模块需要点读，其他模块（Go、AI、后端、前端、项目等）不启用点读。
 export const EnglishSpeakContext=createContext<boolean|null>(null);
@@ -84,11 +76,12 @@ export function EnWords({text,inOption,noSentenceHorn}:{text:string;inOption?:bo
 
 export default function KeywordText({text}:{text:string}){
  const {locale,t}=useI18n(),enableSpeak=useEnglishSpeak(),tip=locale==='en'?'Pronounce':'点击朗读';
- const chunks=text.split(regex);
- return <>{chunks.map((part,i)=>{
-  const key=termAt(chunks,i);
-  if(!key)return <EnWords key={i} text={part}/>;
-  const hasEn=enableSpeak&&/[A-Za-z]{2,}/.test(part);
-  return <Popover key={i}><PopoverTrigger asChild><button className="keyword" aria-label={t("解释 ")+part} onClick={()=>{if(hasEn)sayEnglish(part,0.85)}}>{part}</button></PopoverTrigger><PopoverContent className="term-popup"><h3 className="term-popup-title"><span>{key}</span>{enableSpeak&&/[A-Za-z]{2,}/.test(key)&&<button type="button" className="en-speak-btn" title={tip} aria-label={tip} onClick={()=>sayEnglish(key,0.85)}><Volume2 size={15}/></button>}</h3><p><EnWords text={locale==='en'?englishDefinition(key):glossary[key]}/></p></PopoverContent></Popover>;
+ const segments=tokenizeGlossaryText(text,{skipGlossary:enableSpeak});
+ return <>{segments.map((seg,i)=>{
+  if(seg.kind==='code')return <code key={i} className="inline-code">{seg.code}</code>;
+  if(seg.kind==='text')return <EnWords key={i} text={seg.text}/>;
+  const hasEn=enableSpeak&&/[A-Za-z]{2,}/.test(seg.text);
+  const def=termDefinition(seg.key,locale)??'';
+  return <Popover key={i}><PopoverTrigger asChild><button className="keyword" aria-label={t("解释 ")+seg.text} onClick={()=>{if(hasEn)sayEnglish(seg.text,0.85)}}>{seg.text}</button></PopoverTrigger><PopoverContent className="term-popup"><h3 className="term-popup-title"><span>{seg.key}</span>{enableSpeak&&/[A-Za-z]{2,}/.test(seg.key)&&<button type="button" className="en-speak-btn" title={tip} aria-label={tip} onClick={()=>sayEnglish(seg.key,0.85)}><Volume2 size={15}/></button>}</h3><p><EnWords text={def}/></p></PopoverContent></Popover>;
  })}</>;
 }

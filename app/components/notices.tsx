@@ -3,7 +3,7 @@ import {useEffect,useRef,useState,useSyncExternalStore,type ReactNode,type RefOb
 import {createPortal} from 'react-dom';
 import {Bell,CheckCheck,ChevronDown,ExternalLink,History,MessageSquareReply,RefreshCw,Sparkles,X} from 'lucide-react';
 import {useI18n} from './i18n';
-import {APP_VERSION,BRIDGE_RELEASE,compareSemver,groupReleasesByDay,type BridgeRelease,type Release} from '@/lib/releases';
+import {APP_VERSION,BRIDGE_RELEASE,compareSemver,groupReleasesByDay,type BridgeRelease,type Release} from '@/lib/version';
 import type {Notice} from '@/lib/notify';
 import {useLocalBridgeConfig,type BridgeTarget} from '@/lib/local-bridge-config';
 import {pingBridgeInfo} from '@/lib/local-bridge-client';
@@ -18,11 +18,11 @@ const subscribe=(l:()=>void)=>{listeners.add(l);return()=>{listeners.delete(l)}}
 const useNotices=()=>useSyncExternalStore(subscribe,()=>state,()=>state);
 const SEEN_KEY='notice-release-seen';
 const BRIDGE_SEEN_KEY='notice-bridge-release-seen';
-// 旧网址（workers.dev）停用提醒：只在旧网址上显示，新网址上不显示。
-export const NEW_SITE='https://exhan.dpdns.org',OLD_SITE_END='2026 年 11 月 19 日';
+// 旧网址（workers.dev）迁移提醒：只在旧网址上显示，新网址上不显示。
+export const NEW_SITE='https://exhan.dpdns.org';
 const onOldSite=()=>typeof window!=='undefined'&&window.location.hostname.endsWith('.workers.dev');
 const newSiteHref=()=>NEW_SITE+window.location.pathname+window.location.search;
-const MOVE_TEXT=`网站已经换到新网址 ${NEW_SITE}，旧网址将在 ${OLD_SITE_END}停止服务。请收藏新网址；用同一个账号登录，学习进度和考试记录会自动同步过去（游客的进度只保存在当前浏览器里，换网址后看不到）。`;
+const MOVE_TEXT=`网站已启用新域名 ${NEW_SITE}，使用同一账号登录会自动同步学习记录（游客进度仅保存在当前浏览器中）。`;
 
 async function refresh(){
  try{const r=await fetch('/api/notifications',{cache:'no-store'});if(!r.ok)return;
@@ -178,11 +178,12 @@ export function NoticeBell(){const {locale}=useI18n(),L=(zh:string,en:string)=>l
  const showBridgeItem=Boolean(hasBridgeUser&&bridge&&!bridgeUpToDate);
  const bridgeUnread=Boolean(showBridgeItem&&bridge&&s.bridgeSeen!==bridge.version);
  const count=s.items.filter(n=>!n.read).length+(oldSeen?0:1)+(bridgeUnread?1:0);
+ const unreadRel=unreadReleases(s).length;
  const [snapshot,setSnapshot]=useState<{items:Set<string>;bridge:boolean}>({items:new Set,bridge:false});
  const toggle=()=>{if(!open){setSnapshot({items:new Set(s.items.filter(n=>!n.read).map(n=>n.id)),bridge:bridgeUnread});if(count)void markAllRead();if(bridgeUnread&&bridge)markBridgeReleaseSeen(bridge.version);if(!oldSeen){try{localStorage.setItem('old-site-seen','1')}catch{}setOldSeen(true)}}setOpen(!open)};
- return <div className="notice-bell" ref={box}><button type="button" className="notice-bell-btn" aria-label={L(`通知${count?`（${count} 条未读）`:''}`,`Notifications${count?` (${count} unread)`:''}`)} aria-expanded={open} onClick={toggle}><Bell size={18}/>{count>0&&<span className="notice-count">{count>9?'9+':count}</span>}</button>
+ return <div className="notice-bell" ref={box}><button type="button" className="notice-bell-btn" aria-label={L(`通知${count?`（${count} 条未读）`:''}`,`Notifications${count?` (${count} unread)`:''}`)} aria-expanded={open} onClick={toggle}><Bell size={18}/>{count>0&&<span className="notice-count">{count>9?'9+':count}</span>}{count===0&&unreadRel>0&&<span className="version-dot"/>}</button>
   <NoticePopover open={open} triggerRef={box} onClose={()=>setOpen(false)} label={L('通知','Notifications')}>
-   <div className="notice-panel-head"><strong>{L('通知','Notifications')}</strong>{count===0&&<span><CheckCheck size={14}/>{L('都看过了','All caught up')}</span>}</div>
+   <div className="notice-panel-head"><strong>{L('通知','Notifications')}</strong>{count===0&&<span><CheckCheck size={14}/>{L('都看过了','All caught up')}</span>}<a href="/releases" target="_blank" rel="noopener noreferrer" className="version-all" onClick={()=>{markReleasesSeen();setOpen(false)}}>{L('版本记录','Releases')}{unreadRel>0?` (${unreadRel})`:''}</a></div>
    <div className="notice-list">
     {oldSite&&<a href={newSiteHref()} className="notice-item unread"><Sparkles size={16}/><span><b>{L('网站换新网址了','The site has moved')}</b><small>{MOVE_TEXT}</small><time>{L('点这里打开新网址','Open the new address')}</time></span></a>}
     {showBridgeItem&&bridge&&<a href="/ai/local-bridge" className={'notice-item'+(snapshot.bridge?' unread':'')} onClick={()=>setOpen(false)}><Sparkles size={16}/><span><b>{L(`本地桥接更新 v${bridge.version}`,`Bridge update v${bridge.version}`)}{bridgeOutdated&&s.localBridgeVersion?`（${L(`当前 v${s.localBridgeVersion}`,`now v${s.localBridgeVersion}`)}）`:''}</b><small>{bridge.changes.join('；')}</small><time>{BRIDGE_LAUNCH_CMD}</time></span></a>}

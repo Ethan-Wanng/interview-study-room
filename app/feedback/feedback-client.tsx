@@ -1,7 +1,7 @@
 'use client';
 import {useEffect,useMemo,useRef,useState} from 'react';
 import {useSearchParams} from 'next/navigation';
-import {MessageSquareWarning,Bug,Lightbulb,HelpCircle,Send,CheckCircle2,Clock,Trash2} from 'lucide-react';
+import {MessageSquareWarning,Bug,Lightbulb,HelpCircle,Send,CheckCircle2,Clock,Trash2,ImagePlus,X} from 'lucide-react';
 import SiteHeader from '../components/site-header';
 import {useI18n} from '../components/i18n';
 import {markdownEditing} from '../ai/code-input';
@@ -10,6 +10,55 @@ import '../ai/ai.css';
 import './feedback.css';
 
 const LOCAL_CACHE_KEY='study-feedback-local-v1';
+const MAX_FEEDBACK_IMAGES=4;
+const MAX_FEEDBACK_IMAGE_LEN=220_000;
+
+async function compressFeedbackImage(file:File):Promise<string|null>{
+ const url=URL.createObjectURL(file);
+ try{
+  const img=await new Promise<HTMLImageElement>((ok,bad)=>{
+   const i=new Image();
+   i.onload=()=>ok(i);
+   i.onerror=bad;
+   i.src=url;
+  });
+  for(const [side,q] of [[1280,0.82],[1080,0.75],[960,0.68],[800,0.6],[640,0.52]] as const){
+   const s=Math.min(1,side/Math.max(img.naturalWidth,img.naturalHeight));
+   const c=document.createElement('canvas');
+   c.width=Math.max(1,Math.round(img.naturalWidth*s));
+   c.height=Math.max(1,Math.round(img.naturalHeight*s));
+   const g=c.getContext('2d');
+   if(!g)return null;
+   g.fillStyle='#fff';
+   g.fillRect(0,0,c.width,c.height);
+   g.drawImage(img,0,0,c.width,c.height);
+   const webp=c.toDataURL('image/webp',q);
+   if(webp.startsWith('data:image/webp;')&&webp.length<=MAX_FEEDBACK_IMAGE_LEN)return webp;
+   const jpeg=c.toDataURL('image/jpeg',q);
+   if(jpeg.length<=MAX_FEEDBACK_IMAGE_LEN)return jpeg;
+  }
+  return null;
+ }catch{
+  return null;
+ }finally{
+  URL.revokeObjectURL(url);
+ }
+}
+
+function extractImageFiles(dt:DataTransfer|null):File[]{
+ if(!dt)return [];
+ const fromItems:File[]=[];
+ if(dt.items){
+  for(const item of [...dt.items]){
+   if(item.kind==='file'&&item.type.startsWith('image/')){
+    const f=item.getAsFile();
+    if(f)fromItems.push(f);
+   }
+  }
+ }
+ if(fromItems.length)return fromItems;
+ return [...dt.files].filter(f=>f.type.startsWith('image/'));
+}
 
 function detectModule(qid:string,fallback:string){
  if(fallback)return fallback;
@@ -46,6 +95,8 @@ export default function FeedbackClient({username}:{username:string}){
  const [title,setTitle]=useState(initTitle?`题目反馈：${initTitle.slice(0,60)}`:'');
  const [content,setContent]=useState(initPage?`（所在页面：${initPage.slice(0,200)}）
 `:'');
+ const [images,setImages]=useState<string[]>([]);
+ const [previewImg,setPreviewImg]=useState<string|null>(null);
  const [author,setAuthor]=useState(username);
  const [submitting,setSubmitting]=useState(false);
  const [errMsg,setErrMsg]=useState('');
@@ -53,9 +104,38 @@ export default function FeedbackClient({username}:{username:string}){
 
  const [filter,setFilter]=useState<'all'|'open'|'resolved'|'question'|'mine'>('all');
  const [query,setQuery]=useState('');
+ const [loadingImgs,setLoadingImgs]=useState<Record<string,boolean>>({});
  const [replyingId,setReplyingId]=useState<string|null>(null);
  const [replyDraft,setReplyDraft]=useState('');
  const contentRef=useRef<HTMLTextAreaElement|null>(null);
+ const fileRef=useRef<HTMLInputElement|null>(null);
+
+ useEffect(()=>{
+  if(!previewImg)return;
+  const onKey=(e:KeyboardEvent)=>{if(e.key==='Escape')setPreviewImg(null)};
+  window.addEventListener('keydown',onKey);
+  return()=>window.removeEventListener('keydown',onKey);
+ },[previewImg]);
+
+ async function addImages(files:File[]){
+  const list=files.filter(f=>f.type.startsWith('image/'));
+  if(!list.length)return;
+  const room=MAX_FEEDBACK_IMAGES-images.length;
+  if(room<=0){
+   setErrMsg(L('最多附 4 张图片。','Up to 4 images.'));
+   return;
+  }
+  const picked=list.slice(0,room);
+  const out=(await Promise.all(picked.map(compressFeedbackImage))).filter((x):x is string=>Boolean(x));
+  if(out.length<picked.length){
+   setErrMsg(L('部分图片太大或格式不支持，未添加。','Some images could not be added.'));
+  }else{
+   setErrMsg('');
+  }
+  if(out.length){
+   setImages(v=>[...v,...out].slice(0,MAX_FEEDBACK_IMAGES));
+  }
+ }
 
  useEffect(()=>{
   if(initQid||initTitle){
@@ -98,8 +178,12 @@ export default function FeedbackClient({username}:{username:string}){
  function saveLocal(nextItem:FeedbackItem){
   try{
    const prev=JSON.parse(localStorage.getItem(LOCAL_CACHE_KEY)||'[]') as FeedbackItem[];
-   const filtered=prev.filter(x=>x.id!==nextItem.id);
-   localStorage.setItem(LOCAL_CACHE_KEY,JSON.stringify([nextItem,...filtered].slice(0,50)));
+   const next=[nextItem,...prev.filter(x=>x.id!==nextItem.id)].slice(0,50);
+   try{
+    localStorage.setItem(LOCAL_CACHE_KEY,JSON.stringify(next));
+   }catch{
+    localStorage.setItem(LOCAL_CACHE_KEY,JSON.stringify(next.map(x=>({...x,images:[]}))));
+   }
   }catch{}
  }
 
@@ -111,7 +195,7 @@ export default function FeedbackClient({username}:{username:string}){
    setErrMsg(L('请填写至少 2 个字的反馈标题。','Please enter a title (at least 2 chars).'));
    return;
   }
-  if(content.trim().length<4){
+  if(content.trim().length<4&&images.length===0){
    setErrMsg(L('请填写至少 4 个字的详细说明，方便我们定位问题。','Please enter details (at least 4 chars).'));
    return;
   }
@@ -127,6 +211,7 @@ export default function FeedbackClient({username}:{username:string}){
      questionId:questionId.trim(),
      title:title.trim(),
      content:content.trim(),
+     images,
      author:author.trim()||username,
     }),
    });
@@ -135,6 +220,7 @@ export default function FeedbackClient({username}:{username:string}){
    saveLocal(d.item);
    setItems(prev=>[d.item!,...prev.filter(x=>x.id!==d.item!.id)]);
    setContent('');
+   setImages([]);
    if(!initTitle)setTitle('');
    setOkMsg(L('感谢反馈！我们已收到并记录到反馈列表中。','Thank you! Your feedback has been recorded.'));
   }catch(err){
@@ -162,6 +248,20 @@ export default function FeedbackClient({username}:{username:string}){
     setReplyDraft('');
    }
   }catch{}
+ }
+
+  async function loadItemImages(id:string){
+  if(loadingImgs[id])return;
+  setLoadingImgs(prev=>({...prev,[id]:true}));
+  try{
+   const r=await fetch('/api/feedback?id='+encodeURIComponent(id),{cache:'no-store'});
+   if(!r.ok)return;
+   const d=await r.json() as {images?:string[]};
+   const imgs=Array.isArray(d.images)?d.images:[];
+   setItems(prev=>prev.map(it=>it.id===id?{...it,images:imgs,hasImages:imgs.length>0}:it));
+  }catch{}finally{
+   setLoadingImgs(prev=>({...prev,[id]:false}));
+  }
  }
 
  async function removeItem(id:string){
@@ -317,18 +417,50 @@ export default function FeedbackClient({username}:{username:string}){
         />
        </label>
 
-       <label className="fb-field">
-        <span>{L('详细说明','Description')}</span>
+       <div className="fb-field">
+        <label htmlFor="fb-content">{L('详细说明','Description')}</label>
         <textarea
+         id="fb-content"
          ref={el=>{contentRef.current=el;markdownEditing(el)}}
-         required
+         required={images.length===0}
          value={content}
          onChange={e=>setContent(e.target.value)}
+         onPaste={e=>{
+          const files=extractImageFiles(e.clipboardData);
+          if(files.length){
+           if(!e.clipboardData.getData('text/plain'))e.preventDefault();
+           void addImages(files);
+          }
+         }}
+         onDragOver={e=>{if([...e.dataTransfer.types].includes('Files'))e.preventDefault()}}
+         onDrop={e=>{
+          const files=extractImageFiles(e.dataTransfer);
+          if(files.length){e.preventDefault();void addImages(files)}
+         }}
          placeholder={L('描述','Description')}
          maxLength={2000}
         />
-        <small>{content.length} / 2000</small>
-       </label>
+        {images.length>0&&(
+         <div className="fb-attach">
+          {images.map((u,i)=>(
+           <span key={i}>
+            <img src={u} alt={L('附图','Attached image')} onClick={()=>setPreviewImg(u)}/>
+            <button type="button" onClick={()=>setImages(v=>v.filter((_,j)=>j!==i))} aria-label={L('移除图片','Remove image')}>
+             <X size={12}/>
+            </button>
+           </span>
+          ))}
+         </div>
+        )}
+        <div className="fb-desc-bar">
+         <input ref={fileRef} type="file" accept="image/*" multiple hidden onChange={e=>{if(e.target.files)void addImages([...e.target.files]);e.target.value=''}}/>
+         <button type="button" className="fb-img-btn" onClick={()=>fileRef.current?.click()} disabled={images.length>=MAX_FEEDBACK_IMAGES} aria-label={L('添加图片','Add image')}>
+          <ImagePlus size={14}/>
+          <span>{L('图片','Image')}{images.length>0?` (${images.length}/${MAX_FEEDBACK_IMAGES})`:''}</span>
+         </button>
+         <small>{content.length} / 2000</small>
+        </div>
+       </div>
 
        {!username&&(
         <label className="fb-field">
@@ -404,7 +536,26 @@ export default function FeedbackClient({username}:{username:string}){
            </div>
 
            <h3>{item.title}</h3>
-           <p>{item.content}</p>
+           {item.content&&<p>{item.content}</p>}
+           {item.images?.length>0?(
+            <div className="fb-item-imgs">
+             {item.images.map((u,idx)=>(
+              <img key={idx} src={u} alt={L('反馈附图','Feedback image')} onClick={()=>setPreviewImg(u)}/>
+             ))}
+            </div>
+           ):item.hasImages?(
+            <div style={{marginTop:8}}>
+             <button
+              type="button"
+              className="fb-mini-btn"
+              disabled={Boolean(loadingImgs[item.id])}
+              onClick={()=>void loadItemImages(item.id)}
+             >
+              <ImagePlus size={12} style={{display:'inline',marginRight:4,verticalAlign:'-1px'}}/>
+              {loadingImgs[item.id]?L('加载中…','Loading…'):L('查看附图','View images')}
+             </button>
+            </div>
+           ):null}
 
            {item.reply&&(
             <div className="fb-reply">
@@ -470,6 +621,14 @@ export default function FeedbackClient({username}:{username:string}){
      </section>
      </div>
     </main>
+    {previewImg&&(
+     <div className="fb-lightbox" role="dialog" aria-modal="true" aria-label={L('图片预览','Image preview')} onClick={()=>setPreviewImg(null)}>
+      <button type="button" className="fb-lightbox-close" onClick={()=>setPreviewImg(null)} aria-label={L('关闭','Close')}>
+       <X size={20}/>
+      </button>
+      <img src={previewImg} alt={L('图片预览','Image preview')} onClick={e=>e.stopPropagation()}/>
+     </div>
+    )}
    </div>
   );
  }

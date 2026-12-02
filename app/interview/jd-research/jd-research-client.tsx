@@ -45,6 +45,7 @@ import { ensureAiConfigStatus, getCachedCustomAiSpec } from '../../ai/ai-setting
 import { resolveLiveAiSelection, shouldUseLocalBridge, useGlobalAiModel } from '../../ai/thinking-pref';
 import { LOCAL_PROVIDER_LABEL, useLocalBridgeConfig } from '@/lib/local-bridge-config';
 import { streamDeepViaBridge } from '@/lib/local-bridge-client';
+import { extractResumeFileText } from '@/lib/resume-file-extract';
 import {
  createThrottledCheckpoint,
  makeCheckpointKey,
@@ -52,12 +53,13 @@ import {
  removeAiCheckpoint,
  writeAiCheckpoint,
 } from '@/lib/ai-checkpoint';
-import { aiQuizTypes, type AiQuiz } from '@/content/journey';
-import type { AiTokenUsage as AntigravityUsage } from '@/lib/jd-research-types';
+import type { AiQuiz } from '@/content/journey';
 import {
+ applyDualResumeSlot,
  countJdStudyQuizzes,
  reportToMarkdown,
  resumeToMarkdown,
+ type AiTokenUsage as AntigravityUsage,
  type JdInputKind,
  type JdLiveProgress,
  type JdResearchReport,
@@ -69,8 +71,9 @@ import {
  subscribeJdTaskDone,
  upsertJdBgTask,
 } from '@/lib/jd-bg-tasks';
+import { JdPrintSheets, RichMarkdown } from './jd-print-sheet';
+import { JdResumeTab } from './jd-resume-tab';
 
-const LETTERS = 'ABCDEFGH';
 const fmtTok = (n: number) => (n >= 1000 ? `${(n / 1000).toFixed(n >= 10000 ? 0 : 1)}K` : String(n));
 const fmtDuration = (ms: number, en: boolean) => {
  const sec = Math.max(0, Math.round(ms / 1000));
@@ -180,6 +183,8 @@ type StoredPayload = {
  usage?: AntigravityUsage;
  imported?: { count: number; subject: string } | null;
  error?: string;
+ summaryOnly?: boolean;
+ roleTitle?: string;
 };
 
 type CloudRecord = {
@@ -264,50 +269,6 @@ function legacyLocalKey(username: string): string {
  return `isr_jd_research_v1:${username || 'guest'}`;
 }
 
-function renderInline(line: string) {
- const parts = line.split(/(`[^`]+`|\*\*[^*]+\*\*)/g);
- return parts.map((p, i) => {
-  if (p.startsWith('`') && p.endsWith('`') && p.length > 2) return <code key={i}>{p.slice(1, -1)}</code>;
-  if (p.startsWith('**') && p.endsWith('**') && p.length > 4) return <strong key={i}>{p.slice(2, -2)}</strong>;
-  return <span key={i}>{p}</span>;
- });
-}
-
-function RichMarkdown({ text }: { text: string }) {
- const blocks = text.replace(/\r\n/g, '\n').split(/(```[\s\S]*?```)/g);
- return (
-  <div className="arch-md">
-   {blocks.map((blk, bi) => {
-    if (blk.startsWith('```') && blk.endsWith('```')) {
-     const inner = blk.slice(3, -3);
-     const nl = inner.indexOf('\n');
-     const code = nl >= 0 ? inner.slice(nl + 1) : inner;
-     return (
-      <pre key={bi}>
-       <code>{code.trimEnd()}</code>
-      </pre>
-     );
-    }
-    const lines = blk.split('\n');
-    return (
-     <div key={bi}>
-      {lines.map((line, li) => {
-       const t = line.trim();
-       if (!t) return null;
-       if (/^###\s+/.test(t)) return <h4 key={li}>{renderInline(t.replace(/^###\s+/, ''))}</h4>;
-       if (/^##\s+/.test(t)) return <h3 key={li}>{renderInline(t.replace(/^##\s+/, ''))}</h3>;
-       if (/^#\s+/.test(t)) return <h3 key={li}>{renderInline(t.replace(/^#\s+/, ''))}</h3>;
-       if (/^[-*]\s+/.test(t)) return <p key={li} className="arch-li">• {renderInline(t.replace(/^[-*]\s+/, ''))}</p>;
-       if (/^\d+\.\s+/.test(t)) return <p key={li} className="arch-li">{renderInline(t)}</p>;
-       return <p key={li}>{renderInline(t)}</p>;
-      })}
-     </div>
-    );
-   })}
-  </div>
- );
-}
-
 export default function JdResearchClient({
  username,
  member,
@@ -375,11 +336,17 @@ export default function JdResearchClient({
  const [exportingResumePdf, setExportingResumePdf] = useState(false);
 
  const [generatingResume, setGeneratingResume] = useState(false);
+ const [rewritingProjIdx, setRewritingProjIdx] = useState<number | null>(null);
  const [resumeElapsed, setResumeElapsed] = useState(0);
  const [resumeModel, setResumeModel] = useState('');
  const [resumeThoughts, setResumeThoughts] = useState('');
  const [resumeTail, setResumeTail] = useState('');
  const [resumeErr, setResumeErr] = useState('');
+ const [userResumeText, setUserResumeText] = useState('');
+ const [resumeFileBusy, setResumeFileBusy] = useState(false);
+ const [showResumeComposer, setShowResumeComposer] = useState(false);
+ const [loadingRecordId, setLoadingRecordId] = useState('');
+ const recordDetailCacheRef = useRef<Map<string, CloudRecord>>(new Map());
 
  const [selected, setSelected] = useState<Record<number, boolean>>({});
  const [expandedQ, setExpandedQ] = useState<Record<number, boolean>>({ 0: true });
@@ -433,6 +400,7 @@ export default function JdResearchClient({
    resumeCpRef.current = null;
   }
   setGeneratingResume(false);
+  setRewritingProjIdx(null);
  };
 
  const stopActive = (clearCheckpoint = false) => {
@@ -529,6 +497,7 @@ export default function JdResearchClient({
   setResumeThoughts('');
   setResumeTail('');
   setResumeModel('');
+  setShowResumeComposer(false);
   if (meta?.kind) setKind(meta.kind);
   if (typeof src === 'string' && src) setSource(src);
   setThoughtsOpen(Boolean(th && th.trim()));
@@ -589,6 +558,7 @@ export default function JdResearchClient({
   setResumeThoughts('');
   setResumeTail('');
   setResumeModel('');
+  setShowResumeComposer(false);
   try {
    if (!getCachedCustomAiSpec()) await ensureAiConfigStatus();
    const sel = resolveLiveAiSelection('deep', getCachedCustomAiSpec(), !username);
@@ -720,6 +690,7 @@ export default function JdResearchClient({
 
  const generateResume = async (opts?: {
   bypassCache?: boolean;
+  userResume?: string;
   targetRecordId?: string;
   targetReport?: JdResearchReport;
   initialThoughts?: string;
@@ -728,9 +699,12 @@ export default function JdResearchClient({
  }) => {
   const rid = opts?.targetRecordId ?? activeId;
   const targetRep = opts?.targetReport ?? report;
+  const cleanUserResume = (opts?.userResume ?? '').trim();
+  const resumeMode: 'rewrite' | 'template' = cleanUserResume.length >= 30 ? 'rewrite' : 'template';
   if (!rid || generatingResume || !targetRep) return;
   stopResume(false);
   setGeneratingResume(true);
+  setShowResumeComposer(false);
   setResumeElapsed(0);
   setResumeErr('');
   setResumeThoughts(opts?.initialThoughts ?? '');
@@ -787,13 +761,16 @@ export default function JdResearchClient({
      body: JSON.stringify({
       action: 'prompts',
       task: 'resume',
+      recordId: rid,
+      bypassCache: opts?.bypassCache,
       kind,
       source: source || targetRep.roleTitle,
       report: targetRep,
+      ...(cleanUserResume.length >= 30 ? { userResume: cleanUserResume } : {}),
      }),
      signal: ctl.signal,
     });
-    const pData = (await pRes.json()) as { system?: string; user?: string; error?: string };
+    const pData = (await pRes.json()) as { system?: string; user?: string; library?: unknown[]; mode?: 'rewrite' | 'template'; error?: string };
     if (!pRes.ok || !pData.system || !pData.user) {
      throw new Error(pData.error || L('生成参考简历失败，请重试', 'Resume generation failed'));
     }
@@ -826,8 +803,10 @@ export default function JdResearchClient({
      body: JSON.stringify({
       action: 'parse',
       task: 'resume',
+      library: pData.library,
       rawText: out.text,
       roleTitle: targetRep.roleTitle,
+      mode: pData.mode ?? resumeMode,
      }),
      signal: ctl.signal,
     });
@@ -835,7 +814,7 @@ export default function JdResearchClient({
     if (!parseRes.ok || !parseData.resume) {
      throw new Error(parseData.error || L('参考简历生成未完成，请重试', 'Incomplete resume — please retry'));
     }
-    const doneReport: JdResearchReport = { ...targetRep, resume: parseData.resume };
+    const doneReport: JdResearchReport = applyDualResumeSlot(targetRep, parseData.resume);
     await fetch('/api/ai-interview-records', {
      method: 'POST',
      headers: { 'content-type': 'application/json' },
@@ -848,6 +827,7 @@ export default function JdResearchClient({
     }).catch(() => {});
     cp.clear();
     if (resumeCpRef.current === cp) resumeCpRef.current = null;
+    recordDetailCacheRef.current.delete(rid);
     setReport(doneReport);
     void refreshRecords();
     return;
@@ -858,6 +838,7 @@ export default function JdResearchClient({
     body: JSON.stringify({
      recordId: rid,
      bypassCache: Boolean(opts?.bypassCache),
+     ...(cleanUserResume.length >= 30 ? { userResume: cleanUserResume } : {}),
      model: sel.model,
      thinkingLevel: sel.thinkingLevel,
     }),
@@ -937,6 +918,7 @@ export default function JdResearchClient({
    }
    cp.clear();
    if (resumeCpRef.current === cp) resumeCpRef.current = null;
+   recordDetailCacheRef.current.delete(rid);
    setReport(doneReport);
    if (doneUsage) setReportUsage(doneUsage);
    void refreshRecords();
@@ -960,17 +942,263 @@ export default function JdResearchClient({
   }
  };
 
+ const persistPatchedReport = (rid: string, nextReport: JdResearchReport) => {
+  setReport(nextReport);
+  const cached = recordDetailCacheRef.current.get(rid);
+  if (cached) {
+   recordDetailCacheRef.current.set(rid, {
+    ...cached,
+    updatedAt: Date.now(),
+    payload: { ...cached.payload, report: nextReport },
+   });
+  }
+  void fetch('/api/ai-interview-records', {
+   method: 'POST',
+   headers: { 'content-type': 'application/json' },
+   body: JSON.stringify({
+    id: rid,
+    kind: 'jd-research',
+    patch: true,
+    payload: { report: nextReport },
+   }),
+  }).catch(() => {});
+ };
+
+ const handleSwitchResumeSlot = (mode: 'rewrite' | 'template') => {
+  if (!activeId || !report) return;
+  const target = mode === 'rewrite' ? report.tailoredResume : report.templateResume;
+  if (!target || report.resume === target) return;
+  persistPatchedReport(activeId, applyDualResumeSlot(report, target));
+ };
+
+ const handleFillMetricSlot = (
+  projIdx: number,
+  field: 'actions' | 'results',
+  itemIdx: number,
+  token: string,
+  value: string,
+ ) => {
+  if (!activeId || !report?.resume) return;
+  const projects = report.resume.projects.map((p, pi) => {
+   if (pi !== projIdx) return p;
+   const list = field === 'actions' ? p.actions : p.results;
+   const nextList = list.map((line, ii) => (ii === itemIdx ? line.replace(token, value) : line));
+   return field === 'actions' ? { ...p, actions: nextList } : { ...p, results: nextList };
+  });
+  const nextResume = { ...report.resume, projects };
+  persistPatchedReport(activeId, applyDualResumeSlot(report, nextResume));
+ };
+
+ const rewriteSingleProject = async (projIdx: number, projectNote?: string) => {
+  if (!activeId || generatingResume || !report?.resume?.projects?.[projIdx]) return;
+  stopResume(false);
+  setGeneratingResume(true);
+  setRewritingProjIdx(projIdx);
+  setResumeElapsed(0);
+  setResumeErr('');
+  setResumeThoughts('');
+  setResumeTail('');
+  setResumeModel('');
+
+  const ctl = new AbortController();
+  resumeAbortRef.current = ctl;
+  const t0 = Date.now();
+  resumeTimerRef.current = window.setInterval(() => {
+   setResumeElapsed(Math.floor((Date.now() - t0) / 1000));
+  }, 1000);
+
+  try {
+   if (!getCachedCustomAiSpec()) await ensureAiConfigStatus();
+   if (ctl.signal.aborted) return;
+   const sel = resolveLiveAiSelection('deep', getCachedCustomAiSpec(), !username);
+   const targetProj = report.resume.projects[projIdx];
+
+   if (sel.useLocal) {
+    setResumeModel(`${LOCAL_PROVIDER_LABEL[sel.localCfg.provider]} · ${sel.localCfg.model.trim() || 'default'}`);
+    const pRes = await fetch('/api/jd-research/local-helper', {
+     method: 'POST',
+     headers: { 'content-type': 'application/json' },
+     body: JSON.stringify({
+      action: 'prompts',
+      task: 'resume-project',
+      kind,
+      source: source || report.roleTitle,
+      report,
+      projIdx,
+      ...(projectNote?.trim() ? { projectNote: projectNote.trim() } : {}),
+     }),
+     signal: ctl.signal,
+    });
+    const pData = (await pRes.json()) as { system?: string; user?: string; error?: string };
+    if (!pRes.ok || !pData.system || !pData.user) {
+     throw new Error(pData.error || L('项目重写失败，请重试', 'Project rewrite failed'));
+    }
+    const out = await streamDeepViaBridge({
+     cfg: sel.localCfg,
+     system: pData.system,
+     messages: [{ role: 'user', content: pData.user }],
+     thinkingLevel: sel.thinkingLevel,
+     jsonMode: true,
+     onModel: m => setResumeModel(m),
+     onThink: d => setResumeThoughts(prev => prev + d),
+     onDelta: d => setResumeTail(prev => (prev + d).replace(/\s+/g, ' ').slice(-180)),
+     signal: ctl.signal,
+    });
+    const parseRes = await fetch('/api/jd-research/local-helper', {
+     method: 'POST',
+     headers: { 'content-type': 'application/json' },
+     body: JSON.stringify({
+      action: 'parse',
+      task: 'resume-project',
+      rawText: out.text,
+      projIdx,
+      fallbackProject: targetProj,
+     }),
+     signal: ctl.signal,
+    });
+    const parseData = (await parseRes.json()) as {
+     project?: NonNullable<JdResearchReport['resume']>['projects'][number];
+     error?: string;
+    };
+    if (!parseRes.ok || !parseData.project) {
+     throw new Error(parseData.error || L('项目重写解析失败，请重试', 'Parse failed'));
+    }
+    const updatedResume = {
+     ...report.resume,
+     projects: report.resume.projects.map((p, idx) => (idx === projIdx ? parseData.project! : p)),
+    };
+    persistPatchedReport(activeId, applyDualResumeSlot(report, updatedResume));
+    return;
+   }
+
+   const r = await fetch('/api/jd-research/resume', {
+    method: 'POST',
+    headers: { 'content-type': 'application/json' },
+    body: JSON.stringify({
+     recordId: activeId,
+     projIdx,
+     ...(projectNote?.trim() ? { projectNote: projectNote.trim() } : {}),
+     model: sel.model,
+     thinkingLevel: sel.thinkingLevel,
+    }),
+    signal: ctl.signal,
+   });
+   if (!r.ok || !r.body) {
+    let msg = L('项目重写失败，请重试', 'Project rewrite failed');
+    try {
+     const j = (await r.json()) as { error?: string };
+     if (j.error) msg = j.error;
+    } catch {}
+    throw new Error(msg);
+   }
+
+   const reader = r.body.getReader();
+   const dec = new TextDecoder();
+   let buf = '';
+   let doneReport: JdResearchReport | undefined;
+   let doneUsage: AntigravityUsage | undefined;
+   for (;;) {
+    const { done, value } = await reader.read();
+    if (done) break;
+    buf += dec.decode(value, { stream: true }).replace(/\r\n/g, '\n');
+    let nl: number;
+    while ((nl = buf.indexOf('\n')) >= 0) {
+     const line = buf.slice(0, nl).trim();
+     buf = buf.slice(nl + 1);
+     if (!line) continue;
+     let ev: { type?: string; model?: string; text?: string; report?: JdResearchReport; usage?: AntigravityUsage; error?: string };
+     try {
+      ev = JSON.parse(line) as typeof ev;
+     } catch {
+      continue;
+     }
+     if (ev.model) setResumeModel(ev.model);
+     if (ev.type === 'reset') {
+      setResumeTail('');
+      continue;
+     }
+     if (ev.type === 'thought' && typeof ev.text === 'string' && ev.text) {
+      setResumeThoughts(prev => prev + ev.text);
+      continue;
+     }
+     if (ev.type === 'delta' && typeof ev.text === 'string' && ev.text) {
+      setResumeTail(prev => (prev + ev.text).replace(/\s+/g, ' ').slice(-180));
+      continue;
+     }
+     if (ev.type === 'error') {
+      throw new Error(ev.error || L('项目重写失败，请重试', 'Project rewrite failed'));
+     }
+     if (ev.type === 'done' && ev.report) {
+      doneReport = ev.report;
+      doneUsage = ev.usage;
+     }
+    }
+   }
+   if (!doneReport?.resume) {
+    throw new Error(L('项目重写未完成，请重试', 'Incomplete rewrite'));
+   }
+   recordDetailCacheRef.current.delete(activeId);
+   setReport(doneReport);
+   if (doneUsage) setReportUsage(doneUsage);
+  } catch (e) {
+   if (!ctl.signal.aborted) {
+    setResumeErr((e as Error).message || L('项目重写失败，请重试', 'Project rewrite failed'));
+   }
+  } finally {
+   if (resumeAbortRef.current === ctl) resumeAbortRef.current = null;
+   if (resumeTimerRef.current !== null) {
+    window.clearInterval(resumeTimerRef.current);
+    resumeTimerRef.current = null;
+   }
+   setGeneratingResume(false);
+   setRewritingProjIdx(null);
+  }
+ };
+
  const refreshRecords = async (): Promise<CloudRecord[]> => {
   try {
-   const r = await fetch('/api/ai-interview-records?kind=jd-research', { cache: 'no-store' });
+   const r = await fetch('/api/ai-interview-records?kind=jd-research&summary=1', { cache: 'no-store' });
    if (!r.ok) return [];
    const d = (await r.json()) as { items?: CloudRecord[] };
-   const items = Array.isArray(d.items) ? d.items : [];
+   const items = (Array.isArray(d.items) ? d.items : []).map(it => {
+    const cached = recordDetailCacheRef.current.get(it.id);
+    if (cached && !cached.payload?.summaryOnly && cached.updatedAt >= it.updatedAt) {
+     return { ...it, payload: cached.payload };
+    }
+    return it;
+   });
    setRecords(items);
    return items;
   } catch {
    return [];
   }
+ };
+
+ const ensureFullRecord = async (recOrId: CloudRecord | string, forceRefresh = false): Promise<CloudRecord | null> => {
+  const rec = typeof recOrId === 'string' ? null : recOrId;
+  const id = typeof recOrId === 'string' ? recOrId : recOrId.id;
+  if (!id) return null;
+  if (!forceRefresh) {
+   const cached = recordDetailCacheRef.current.get(id);
+   if (cached && !cached.payload?.summaryOnly && (!rec || cached.updatedAt >= rec.updatedAt)) {
+    return cached;
+   }
+   if (rec && !rec.payload?.summaryOnly && (rec.payload?.report || rec.payload?.rawText || rec.payload?.partialReport)) {
+    recordDetailCacheRef.current.set(id, rec);
+    return rec;
+   }
+  }
+  try {
+   const r = await fetch('/api/ai-interview-records?id=' + encodeURIComponent(id), { cache: 'no-store' });
+   if (!r.ok) return rec;
+   const d = (await r.json()) as { item?: CloudRecord };
+   if (d.item) {
+    recordDetailCacheRef.current.set(id, d.item);
+    setRecords(prev => prev.map(x => (x.id === id ? d.item! : x)));
+    return d.item;
+   }
+  } catch {}
+  return rec;
  };
 
  const pollLegacyTask = async (
@@ -1136,9 +1364,10 @@ export default function JdResearchClient({
 
  useEffect(() => {
   return subscribeJdTaskDone(ev => {
-   void refreshRecords().then(items => {
+   void (async () => {
+    await refreshRecords();
     if (ev.status === 'completed' && activeIdRef.current === ev.recordId) {
-     const hit = items.find(x => x.id === ev.recordId);
+     const hit = await ensureFullRecord(ev.recordId, true);
      if (hit?.payload) {
       applyReportView(
        hit.id,
@@ -1159,7 +1388,7 @@ export default function JdResearchClient({
       stopActive();
      }
     }
-   });
+   })();
   });
   // eslint-disable-next-line react-hooks/exhaustive-deps
  }, []);
@@ -1238,7 +1467,9 @@ export default function JdResearchClient({
     } catch {}
     return;
    }
-   const target = (wantId ? items.find(x => x.id === wantId) : null) || items[0];
+   const initialCandidate = (wantId ? items.find(x => x.id === wantId) : null) || items[0];
+   const target = (await ensureFullRecord(initialCandidate)) ?? initialCandidate;
+   if (!alive) return;
    if (target.status === 'running' && target.interactionId && target.sig && target.payload?.pipeline !== 'v3-steps' && target.payload?.pipeline !== 'local-bridge') {
     void pollLegacyTask(target);
    } else if (target.status === 'running') {
@@ -1299,13 +1530,13 @@ export default function JdResearchClient({
   // eslint-disable-next-line react-hooks/exhaustive-deps
  }, [username]);
 
- const openRecord = (rec: CloudRecord) => {
-  if (streamingRecordIdRef.current && rec.id === streamingRecordIdRef.current) {
+ const openRecord = async (recOrSummary: CloudRecord) => {
+  if (streamingRecordIdRef.current && recOrSummary.id === streamingRecordIdRef.current) {
    bgModeRef.current = false;
    setError('');
    setBgTip('');
    setRenaming(false);
-   setActiveId(rec.id);
+   setActiveId(recOrSummary.id);
    setReport(null);
    setBusy(true);
    return;
@@ -1313,6 +1544,13 @@ export default function JdResearchClient({
   stopActive();
   setError('');
   setRenaming(false);
+  let rec = recOrSummary;
+  if (rec.payload?.summaryOnly || (!rec.payload?.report && !rec.payload?.rawText && !rec.payload?.partialReport)) {
+   setLoadingRecordId(rec.id);
+   const full = await ensureFullRecord(rec);
+   setLoadingRecordId(cur => (cur === rec.id ? '' : cur));
+   if (full) rec = full;
+  }
   if (rec.status === 'running' && rec.interactionId && rec.sig && rec.payload?.pipeline !== 'v3-steps') {
    setReport(null);
    setRawText('');
@@ -1512,6 +1750,7 @@ export default function JdResearchClient({
   setResumeThoughts('');
   setResumeTail('');
   setResumeModel('');
+  setShowResumeComposer(false);
   setPartialReport(opts?.existingPartial ?? null);
   setLiveProgress({
    stage: 1,
@@ -2997,7 +3236,7 @@ export default function JdResearchClient({
        <div
         key={rec.id}
         className={'jdr-hist-chip' + (activeId === rec.id ? ' on' : '')}
-        onClick={() => openRecord(rec)}
+        onClick={() => void openRecord(rec)}
         onDoubleClick={() => {
          if (activeId === rec.id) {
           setRenameVal(report?.roleTitle || rec.title);
@@ -3005,7 +3244,7 @@ export default function JdResearchClient({
          }
         }}
        >
-        {rec.status === 'running' ? <i className="jdr-hist-dot" /> : <History size={12} />}
+        {rec.status === 'running' || loadingRecordId === rec.id ? <i className="jdr-hist-dot" /> : <History size={12} />}
         <span>{rec.title}</span>
         <button
          type="button"
@@ -3702,8 +3941,8 @@ export default function JdResearchClient({
           <Briefcase size={14} />
           <span>
            {report.resume
-            ? L(`参考简历 (${report.resume.projects.length})`, `Resume (${report.resume.projects.length})`)
-            : L('参考简历', 'Resume')}
+            ? L(`简历诊断 (${report.resume.projects.length})`, `Resume (${report.resume.projects.length})`)
+            : L('简历诊断', 'Resume')}
           </span>
          </button>
         </div>
@@ -3964,505 +4203,47 @@ export default function JdResearchClient({
         )}
 
         {tab === 'resume' && (
-         <section className="jdr-panel">
-          {generatingResume ? (
-           <div className="ai-card arch-reply-card">
-            <div className="arch-running">
-             <div className="jdr-stream-meta">
-              <span className="arch-running-left">
-               <Loader2 size={16} className="ai-spin" />
-               <span>
-                {L(
-                 `生成参考简历 · ${fmtDuration(resumeElapsed * 1000, false)}`,
-                 `Generating Resume · ${fmtDuration(resumeElapsed * 1000, true)}`,
-                )}
-               </span>
-              </span>
-              {resumeModel && <span className="jdr-model-pill">{resumeModel}</span>}
-             </div>
-             <div className="jdr-run-btns">
-              <button type="button" className="button secondary arch-stop-btn" onClick={() => stopResume(true)}>
-               <Square size={12} fill="currentColor" />
-               <span>{L('停止', 'Stop')}</span>
-              </button>
-             </div>
-            </div>
-
-            {resumeThoughts && (
-             <div className="arch-thoughts">
-              <div className="arch-thoughts-btn" style={{ cursor: 'default' }}>
-               <span>{L('思考过程', 'Reasoning')}</span>
-              </div>
-              <pre className="arch-thoughts-body">{resumeThoughts}</pre>
-             </div>
-            )}
-
-            {resumeTail && (
-             <div className="jdr-stream-tail" aria-live="off">
-              <span className="jdr-tail-tag">{L('实时输出流', 'Live Stream')}</span>
-              <code>{resumeTail} ▋</code>
-             </div>
-            )}
-           </div>
-          ) : !report.resume ? (
-           <div className="ai-card jdr-resume-empty">
-            <Briefcase size={26} style={{ color: 'var(--primary)' }} />
-            <h3>{L('暂无参考简历', 'No reference resume')}</h3>
-            {resumeErr && <p className="ai-grade-error" style={{ margin: 0 }}>{resumeErr}</p>}
-            {member && activeId && (
-             <button
-              type="button"
-              className="button primary"
-              onClick={() => void generateResume()}
-             >
-              <Briefcase size={15} />
-              <span>{L('生成参考简历', 'Generate Resume')}</span>
-             </button>
-            )}
-           </div>
-          ) : (
-           <>
-            <div className="ai-card jdr-qbar">
-             <div className="jdr-qbar-left">
-              <strong className="jdr-resume-role">{report.resume.targetRole}</strong>
-             </div>
-             <div className="jdr-qbar-right">
-              <button
-               type="button"
-               className="ai-note-pill"
-               onClick={() => void copyText('resume-all', resumeMarkdown)}
-              >
-               {copiedKey === 'resume-all' ? <Check size={13} /> : <Copy size={13} />}
-               <span>{copiedKey === 'resume-all' ? L('已复制', 'Copied') : L('复制 MD', 'Copy MD')}</span>
-              </button>
-              <button type="button" className="ai-note-pill" onClick={downloadResumeMarkdown}>
-               <FileDown size={13} />
-               <span>{L('下载 MD', 'MD')}</span>
-              </button>
-              <button
-               type="button"
-               className="ai-note-pill"
-               disabled={exportingResumePdf}
-               onClick={() => void handleExportResumePdf()}
-              >
-               {exportingResumePdf ? <Loader2 size={13} className="ai-spin" /> : <FileText size={13} />}
-               <span>{exportingResumePdf ? L('导出中…', 'Exporting…') : L('导出 PDF', 'PDF')}</span>
-              </button>
-              <AddToNoteButton
-               compact
-               title={`${report.resume.targetRole} · ${L('参考简历', 'Reference Resume')}`.slice(0, 64)}
-               questionOnly={resumeMarkdown}
-               questionAndAnswer={resumeMarkdown}
-               source={{
-                kind: 'interview',
-                label: `${L('参考简历', 'Resume')} · ${report.resume.targetRole.slice(0, 20)}`,
-                href: activeId ? `/interview/jd-research?id=${encodeURIComponent(activeId)}&tab=resume` : '/interview/jd-research',
-               }}
-              />
-              {member && activeId && (
-               <button
-                type="button"
-                className="button secondary arch-new-btn"
-                onClick={() => void generateResume({ bypassCache: true })}
-               >
-                <RotateCcw size={14} />
-                <span>{L('重新生成', 'Regenerate')}</span>
-               </button>
-              )}
-             </div>
-            </div>
-
-            {resumeErr && <p className="ai-grade-error" style={{ margin: 0 }}>{resumeErr}</p>}
-
-            {report.resume.positioning && (
-             <div className="ai-card jdr-resume-card">
-              <h3>{L('个人定位', 'Positioning')}</h3>
-              <p className="jdr-summary">{report.resume.positioning}</p>
-             </div>
-            )}
-
-            {report.resume.techStack.length > 0 && (
-             <div className="ai-card jdr-resume-card">
-              <h3>{L('技术栈', 'Tech Stack')}</h3>
-              <div className="jdr-skill-grid">
-               {report.resume.techStack.map((grp, gi) => (
-                <div key={gi} className="jdr-skill-group">
-                 <strong>{grp.category}</strong>
-                 <ul>
-                  {grp.items.map((item, ii) => (
-                   <li key={ii}>{item}</li>
-                  ))}
-                 </ul>
-                </div>
-               ))}
-              </div>
-             </div>
-            )}
-
-            <div className="jdr-resume-projects">
-             {report.resume.projects.map((proj, pi) => {
-              const projMd = [
-               `### ${proj.name}（${[proj.role, proj.period].filter(Boolean).join(' · ')}）`,
-               proj.stack.length ? `- **技术栈**：${proj.stack.join(' / ')}` : '',
-               proj.background ? `- **项目背景**：${proj.background}` : '',
-               proj.actions.length ? `- **核心工作**：\n${proj.actions.map(a => `  - ${a}`).join('\n')}` : '',
-               proj.results.length ? `- **量化成果**：\n${proj.results.map(r => `  - ${r}`).join('\n')}` : '',
-               proj.interviewTips?.length ? `- **面试深挖准备**：\n${proj.interviewTips.map(t => `  - ${t}`).join('\n')}` : '',
-              ]
-               .filter(Boolean)
-               .join('\n');
-              return (
-               <article key={pi} className="ai-card jdr-proj-card">
-                <div className="jdr-proj-head">
-                 <div className="jdr-proj-title-wrap">
-                  <h3>{proj.name}</h3>
-                  <div className="jdr-head-tags">
-                   <span className="jdr-style-tag">{proj.role}</span>
-                   {proj.period && <span className="jdr-qtag">{proj.period}</span>}
-                  </div>
-                 </div>
-                 <div className="jdr-proj-actions">
-                  {activeId && (
-                   <a
-                    href={`/interview/project-drill?id=${encodeURIComponent(activeId)}&proj=${pi}${proj.drill ? '' : '&autostart=1'}`}
-                    className="ai-note-pill"
-                    style={{ textDecoration: 'none' }}
-                   >
-                    <Sparkles size={13} />
-                    <span>{proj.drill ? L('继续深挖', 'Continue Drill') : L('预判深挖', 'Project Drill')}</span>
-                   </a>
-                  )}
-                  <button
-                   type="button"
-                   className="ai-note-pill"
-                   onClick={() => void copyText(`proj-${pi}`, projMd)}
-                  >
-                   {copiedKey === `proj-${pi}` ? <Check size={13} /> : <Copy size={13} />}
-                   <span>{copiedKey === `proj-${pi}` ? L('已复制', 'Copied') : L('复制', 'Copy')}</span>
-                  </button>
-                 </div>
-                </div>
-
-                {proj.stack.length > 0 && (
-                 <div className="jdr-proj-stack">
-                  {proj.stack.map((tk, ti) => (
-                   <span key={ti} className="jdr-qtag">{tk}</span>
-                  ))}
-                 </div>
-                )}
-
-                {proj.background && (
-                 <div className="jdr-proj-sec">
-                  <strong>{L('项目背景', 'Background')}</strong>
-                  <p>{proj.background}</p>
-                 </div>
-                )}
-
-                {proj.actions.length > 0 && (
-                 <div className="jdr-proj-sec">
-                  <strong>{L('核心工作', 'Key Actions')}</strong>
-                  <ul>
-                   {proj.actions.map((act, ai) => (
-                    <li key={ai}>{act}</li>
-                   ))}
-                  </ul>
-                 </div>
-                )}
-
-                {proj.results.length > 0 && (
-                 <div className="jdr-proj-sec">
-                  <strong>{L('量化成果', 'Results')}</strong>
-                  <ul>
-                   {proj.results.map((res, ri) => (
-                    <li key={ri}>{res}</li>
-                   ))}
-                  </ul>
-                 </div>
-                )}
-
-                {proj.interviewTips && proj.interviewTips.length > 0 && (
-                 <div className="jdr-followups">
-                  <div className="jdr-followups-head">
-                   <strong>{L('面试深挖准备', 'Interview Defense')}</strong>
-                   {activeId && (
-                    <a
-                     href={`/interview/project-drill?id=${encodeURIComponent(activeId)}&proj=${pi}${proj.drill ? '' : '&autostart=1'}`}
-                     className="jdr-link-pill"
-                    >
-                     <span>{L('引导教学与作答', 'Guided Practice')}</span>
-                     <ArrowUpRight size={13} />
-                    </a>
-                   )}
-                  </div>
-                  <ul>
-                   {proj.interviewTips.map((tip, ti) => (
-                    <li key={ti}>{tip}</li>
-                   ))}
-                  </ul>
-                 </div>
-                )}
-               </article>
-              );
-             })}
-            </div>
-           </>
-          )}
-         </section>
+         <JdResumeTab
+          L={L}
+          member={member}
+          activeId={activeId}
+          report={report}
+          copiedKey={copiedKey}
+          onCopy={(key, text) => void copyText(key, text)}
+          resumeMarkdown={resumeMarkdown}
+          onDownloadMd={downloadResumeMarkdown}
+          exportingResumePdf={exportingResumePdf}
+          onExportPdf={() => void handleExportResumePdf()}
+          generatingResume={generatingResume}
+          rewritingProjIdx={rewritingProjIdx}
+          resumeElapsed={resumeElapsed}
+          resumeModel={resumeModel}
+          resumeThoughts={resumeThoughts}
+          resumeTail={resumeTail}
+          resumeErr={resumeErr}
+          userResumeText={userResumeText}
+          setUserResumeText={setUserResumeText}
+          resumeFileBusy={resumeFileBusy}
+          showResumeComposer={showResumeComposer}
+          setShowResumeComposer={setShowResumeComposer}
+          onExtractResumeFile={file => {
+           setResumeFileBusy(true);
+           setResumeErr('');
+           void extractResumeFileText(file)
+            .then(txt => setUserResumeText(txt))
+            .catch(err => setResumeErr(err instanceof Error ? err.message : L('文件读取失败', 'Read failed')))
+            .finally(() => setResumeFileBusy(false));
+          }}
+          onStopResume={() => stopResume(true)}
+          onGenerateResume={opts => void generateResume(opts)}
+          onRewriteProject={(projIdx, note) => void rewriteSingleProject(projIdx, note)}
+          onSwitchSlot={handleSwitchResumeSlot}
+          onFillMetricSlot={handleFillMetricSlot}
+          fmtDuration={fmtDuration}
+         />
         )}
 
-        {/* Offscreen printable sheet for A4 PDF export (includes Profile, Roadmap, Study Quizzes, and Interview Questions) */}
-        <div ref={printRef} className="jdr-print-host" aria-hidden="true">
-         <h1>{report.roleTitle}</h1>
-         <p>
-          {[report.inferredLevel, report.prepDays, report.companyStyle].filter(Boolean).join(' · ')}
-         </p>
-         {report.summary && <p>{report.summary}</p>}
-
-         {report.dimensions.length > 0 && (
-          <>
-           <h2>一、核心考点权重</h2>
-           <ul>
-            {report.dimensions.map((d, i) => (
-             <li key={i}>
-              <strong>
-               [{d.priority} · {d.weight}%] {d.name}
-              </strong>
-              ：{d.focus}
-             </li>
-            ))}
-           </ul>
-          </>
-         )}
-
-         {report.traps.length > 0 && (
-          <>
-           <h2>二、高频扣分点</h2>
-           <ol>
-            {report.traps.map((t, i) => (
-             <li key={i}>{t}</li>
-            ))}
-           </ol>
-          </>
-         )}
-
-         {report.roadmap.length > 0 && (
-          <>
-           <h2>三、分阶段复习路径与配套学习题</h2>
-           {report.roadmap.map((s, si) => (
-            <div key={si} className="jdr-print-item">
-             <h3>
-              {s.phase} · {s.title}
-             </h3>
-             <ul>
-              {s.goals.map((g, gi) => (
-               <li key={gi}>{g}</li>
-              ))}
-             </ul>
-             {s.quizzes &&
-              s.quizzes.map((qz, qi) => (
-               <div key={qz.id} className="jdr-print-item">
-                <p>
-                 <strong>
-                  练习 {qi + 1}（{aiQuizTypes[qz.type ?? 'single']}）：{qz.q}
-                 </strong>
-                </p>
-                {qz.code && <pre>{qz.code}</pre>}
-                {'options' in qz && Array.isArray(qz.options) && (
-                 <ul>
-                  {qz.options.map((opt, oi) => (
-                   <li key={oi}>
-                    {LETTERS[oi] || oi + 1}. {opt}
-                   </li>
-                  ))}
-                 </ul>
-                )}
-                {qz.type === 'multi' ? (
-                 <p>
-                  <strong>正确答案：</strong>
-                  {qz.answers.map(a => LETTERS[a] || a + 1).join('、')}
-                 </p>
-                ) : qz.type === 'fill' ? (
-                 <p>
-                  <strong>参考答案：</strong>
-                  {qz.accepted.join(' / ')}
-                 </p>
-                ) : qz.type === 'short' || qz.type === 'code' || qz.type === 'design' ? (
-                 <>
-                  {qz.type === 'code' ? (
-                   qz.references && Object.values(qz.references).filter(Boolean).length > 1 ? (
-                    Object.entries(qz.references)
-                     .filter(([, code]) => Boolean(code?.trim()))
-                     .map(([lang, code]) => (
-                      <div key={lang}>
-                       <strong>{lang}</strong>
-                       <pre>{code}</pre>
-                      </div>
-                     ))
-                   ) : (
-                    <pre>{qz.reference}</pre>
-                   )
-                  ) : (
-                   <p>
-                    <strong>参考答案：</strong>
-                    {qz.reference}
-                   </p>
-                  )}
-                  {qz.points?.length > 0 && (
-                   <p>
-                    <strong>得分要点：</strong>
-                    {qz.points.join('；')}
-                   </p>
-                  )}
-                 </>
-                ) : (
-                 'answer' in qz &&
-                 typeof qz.answer === 'number' && (
-                  <p>
-                   <strong>正确答案：</strong>
-                   {LETTERS[qz.answer] || qz.answer + 1}
-                  </p>
-                 )
-                )}
-                {qz.explain && (
-                 <p>
-                  <strong>解析：</strong>
-                  {qz.explain}
-                 </p>
-                )}
-               </div>
-              ))}
-            </div>
-           ))}
-          </>
-         )}
-
-         {report.questions.length > 0 && (
-          <>
-           <h2>四、专题高频面试题</h2>
-           {report.questions.map((q, qi) => (
-            <div key={qi} className="jdr-print-item">
-             <h3>
-              {qi + 1}. [{q.difficulty}] {q.title}
-             </h3>
-             {q.whyAsked && <p>考察点：{q.whyAsked}</p>}
-             <RichMarkdown text={q.answer} />
-             {q.followups.length > 0 && <p>常见追问：{q.followups.join('；')}</p>}
-            </div>
-           ))}
-          </>
-         )}
-
-         {report.resume && (
-          <>
-           <h2>五、岗位参考简历</h2>
-           {report.resume.positioning && <p>{report.resume.positioning}</p>}
-           {report.resume.techStack.length > 0 && (
-            <div className="jdr-print-item">
-             <h3>专业技术栈</h3>
-             {report.resume.techStack.map((grp, gi) => (
-              <div key={gi}>
-               <p><strong>{grp.category}</strong></p>
-               <ul>
-                {grp.items.map((it, ii) => (
-                 <li key={ii}>{it}</li>
-                ))}
-               </ul>
-              </div>
-             ))}
-            </div>
-           )}
-           {report.resume.projects.map((proj, pi) => (
-            <div key={pi} className="jdr-print-item">
-             <h3>
-              {proj.name}（{[proj.role, proj.period].filter(Boolean).join(' · ')}）
-             </h3>
-             {proj.stack.length > 0 && <p>技术栈：{proj.stack.join(' / ')}</p>}
-             {proj.background && <p>项目背景：{proj.background}</p>}
-             {proj.actions.length > 0 && (
-              <ul>
-               {proj.actions.map((act, ai) => (
-                <li key={ai}>{act}</li>
-               ))}
-              </ul>
-             )}
-             {proj.results.length > 0 && (
-              <ul>
-               {proj.results.map((res, ri) => (
-                <li key={ri}>{res}</li>
-               ))}
-              </ul>
-             )}
-            </div>
-           ))}
-          </>
-         )}
-        </div>
-
-        {report.resume && (
-         <div ref={resumePrintRef} className="jdr-print-host" aria-hidden="true">
-          <h1>参考简历 · {report.resume.targetRole}</h1>
-          {report.resume.positioning && <p>{report.resume.positioning}</p>}
-          {report.resume.techStack.length > 0 && (
-           <>
-            <h2>专业技术栈</h2>
-            {report.resume.techStack.map((grp, gi) => (
-             <div key={gi} className="jdr-print-item">
-              <h3>{grp.category}</h3>
-              <ul>
-               {grp.items.map((it, ii) => (
-                <li key={ii}>{it}</li>
-               ))}
-              </ul>
-             </div>
-            ))}
-           </>
-          )}
-          {report.resume.projects.length > 0 && (
-           <>
-            <h2>核心项目经历</h2>
-            {report.resume.projects.map((proj, pi) => (
-             <div key={pi} className="jdr-print-item">
-              <h3>
-               {proj.name}（{[proj.role, proj.period].filter(Boolean).join(' · ')}）
-              </h3>
-              {proj.stack.length > 0 && <p><strong>技术栈：</strong>{proj.stack.join(' / ')}</p>}
-              {proj.background && <p><strong>项目背景：</strong>{proj.background}</p>}
-              {proj.actions.length > 0 && (
-               <>
-                <p><strong>核心工作：</strong></p>
-                <ul>
-                 {proj.actions.map((act, ai) => (
-                  <li key={ai}>{act}</li>
-                 ))}
-                </ul>
-               </>
-              )}
-              {proj.results.length > 0 && (
-               <>
-                <p><strong>量化成果：</strong></p>
-                <ul>
-                 {proj.results.map((res, ri) => (
-                  <li key={ri}>{res}</li>
-                 ))}
-                </ul>
-               </>
-              )}
-              {proj.interviewTips && proj.interviewTips.length > 0 && (
-               <>
-                <p><strong>面试深挖准备：</strong></p>
-                <ul>
-                 {proj.interviewTips.map((tip, ti) => (
-                  <li key={ti}>{tip}</li>
-                 ))}
-                </ul>
-               </>
-              )}
-             </div>
-            ))}
-           </>
-          )}
-         </div>
-        )}
+        <JdPrintSheets report={report} printRef={printRef} resumePrintRef={resumePrintRef} />
        </>
       ) : (
        <div className="ai-card arch-reply-card">

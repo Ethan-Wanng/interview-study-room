@@ -13,6 +13,8 @@ import {aiLevels} from '@/content/ai-journey';
 import {aiExams} from '@/content/exams/ai';
 import {backendLevels} from '@/content/backend-journey';
 import {backendExams} from '@/content/exams/backend';
+import {backendDbLevels} from '@/content/backend-db-journey';
+import {backendMsLevels} from '@/content/backend-ms-journey';
 import {frontendLevels} from '@/content/frontend-journey';
 import {frontendExams} from '@/content/exams/frontend';
 import {projectLevels} from '@/content/project-journey';
@@ -29,6 +31,8 @@ const subjects:{id:string;name:string;levels:AiLevel[];exams:Exam[]}[]=[
  {id:'ai',name:'AI 开发',levels:aiLevels,exams:aiExams},
  {id:'go',name:'Go 开发',levels:goLevels,exams:goExams},
  {id:'backend',name:'后端通用',levels:backendLevels,exams:backendExams},
+ {id:'backend-db',name:'后端 · MySQL 数据库',levels:backendDbLevels,exams:[]},
+ {id:'backend-ms',name:'后端 · 微服务与云原生',levels:backendMsLevels,exams:[]},
  {id:'frontend',name:'前端开发',levels:frontendLevels,exams:frontendExams},
  {id:'rust',name:'Rust 开发',levels:rustLevels,exams:rustExams},
  {id:'python',name:'Python 开发',levels:pythonLevels,exams:pythonExams},

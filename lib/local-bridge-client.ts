@@ -1,3 +1,4 @@
+import { TUTOR_ROUTER, TUTOR_REFUSAL, parseTutorRoute } from './tutor-routing';
 import {
   GRADE_SYSTEM_PROMPT,
   STANDARD_SYSTEM_PROMPT,
@@ -308,6 +309,25 @@ export async function pingBridge(target: BridgeTarget, parentSignal?: AbortSigna
   return info.ok;
 }
 
+export async function wakeAndWaitForBridge(
+  target: BridgeTarget,
+  maxWaitMs = 4800,
+  parentSignal?: AbortSignal,
+): Promise<boolean> {
+  triggerBridgeProtocolWake({ autoOnce: false });
+  const delays = [450, 900, 1400, 1800];
+  let elapsed = 0;
+  for (const ms of delays) {
+    if (parentSignal?.aborted || elapsed >= maxWaitMs) break;
+    await new Promise<void>(resolve => setTimeout(resolve, ms));
+    elapsed += ms;
+    if (parentSignal?.aborted) break;
+    const info = await pingBridgeInfo(target, parentSignal);
+    if (info.ok) return true;
+  }
+  return false;
+}
+
 export async function probeBridgeProviders(
   target: BridgeTarget,
   token: string,
@@ -317,38 +337,45 @@ export async function probeBridgeProviders(
   const tok = token.trim();
   const relayCode = extractRelayCode(target);
   const { baseUrl, displayHost } = getLocalProbeTarget(target);
+  let localReachable = false;
 
   if ((!mobile || hasCustomNonDeadUrl(target)) && tok) {
-    const timeoutCtl = new AbortController();
-    const timer = setTimeout(() => timeoutCtl.abort(), 25_000);
-    const { signal, cleanup } = combineAbortSignals(parentSignal, timeoutCtl.signal);
-    try {
-      const res = await fetch(`${baseUrl}/v1/providers`, {
-        method: 'GET',
-        headers: { Authorization: `Bearer ${tok}` },
-        signal,
-      });
-      if (res.status === 401) {
-        return { ok: false, code: 'unauthorized', message: '配对码无效' };
+    const pingRes = await pingLoopbackOnly(baseUrl, parentSignal, 1800);
+    localReachable = pingRes.ok;
+    if (localReachable) {
+      const timeoutCtl = new AbortController();
+      const timer = setTimeout(() => timeoutCtl.abort(), 14_000);
+      const { signal, cleanup } = combineAbortSignals(parentSignal, timeoutCtl.signal);
+      try {
+        const res = await fetch(`${baseUrl}/v1/providers`, {
+          method: 'GET',
+          headers: { Authorization: `Bearer ${tok}` },
+          signal,
+        });
+        if (res.status === 401) {
+          return { ok: false, code: 'unauthorized', message: '配对码无效' };
+        }
+        if (res.status === 403) {
+          return { ok: false, code: 'forbidden', message: '来源或 Host 被拒绝' };
+        }
+        if (res.ok) {
+          const json = (await res.json()) as { providers?: LocalProviderInfo[] };
+          return { ok: true, providers: Array.isArray(json.providers) ? json.providers : [], transport: 'local' };
+        }
+      } catch {
+        // Local bridge ping succeeded but provider detection timed out: fail fast instead of stalling 25s on relay
+        return { ok: false, code: 'error', message: '本机桥接探测超时，请点击刷新重试' };
+      } finally {
+        clearTimeout(timer);
+        cleanup();
       }
-      if (res.status === 403) {
-        return { ok: false, code: 'forbidden', message: '来源或 Host 被拒绝' };
-      }
-      if (res.ok) {
-        const json = (await res.json()) as { providers?: LocalProviderInfo[] };
-        return { ok: true, providers: Array.isArray(json.providers) ? json.providers : [], transport: 'local' };
-      }
-    } catch {
-      // Fall through to cloud relay
-    } finally {
-      clearTimeout(timer);
-      cleanup();
+      return { ok: false, code: 'error', message: '本机桥接返回异常，请点击刷新重试' };
     }
   }
 
-  // Fallback to same-origin cloud relay
+  // Fallback to same-origin cloud relay (fast 6s timeout on desktop when local is offline; 18s on mobile)
   const relayCtl = new AbortController();
-  const relayTimer = setTimeout(() => relayCtl.abort(), 25_000);
+  const relayTimer = setTimeout(() => relayCtl.abort(), mobile ? 18_000 : 6_000);
   const { signal: relaySig, cleanup: relayCleanup } = combineAbortSignals(parentSignal, relayCtl.signal);
   try {
     const res = await fetch('/api/bridge-relay/providers', {
@@ -388,30 +415,33 @@ export async function refreshBridgeProvider(
   const { baseUrl, displayHost } = getLocalProbeTarget(target);
 
   if ((!mobile || hasCustomNonDeadUrl(target)) && tok) {
-    const timeoutCtl = new AbortController();
-    const timer = setTimeout(() => timeoutCtl.abort(), 25_000);
-    const { signal, cleanup } = combineAbortSignals(parentSignal, timeoutCtl.signal);
-    try {
-      const res = await fetch(`${baseUrl}/v1/providers/${provider}/refresh`, {
-        method: 'POST',
-        headers: { Authorization: `Bearer ${tok}` },
-        signal,
-      });
-      if (res.status === 401) return { ok: false, message: '配对码无效' };
-      if (res.ok) {
-        const data = (await res.json()) as LocalProviderInfo;
-        return { ok: true, provider: data, transport: 'local' };
+    const pingRes = await pingLoopbackOnly(baseUrl, parentSignal, 1800);
+    if (pingRes.ok) {
+      const timeoutCtl = new AbortController();
+      const timer = setTimeout(() => timeoutCtl.abort(), 14_000);
+      const { signal, cleanup } = combineAbortSignals(parentSignal, timeoutCtl.signal);
+      try {
+        const res = await fetch(`${baseUrl}/v1/providers/${provider}/refresh`, {
+          method: 'POST',
+          headers: { Authorization: `Bearer ${tok}` },
+          signal,
+        });
+        if (res.status === 401) return { ok: false, message: '配对码无效' };
+        if (res.ok) {
+          const data = (await res.json()) as LocalProviderInfo;
+          return { ok: true, provider: data, transport: 'local' };
+        }
+      } catch {
+        return { ok: false, message: '刷新超时，请再试一次' };
+      } finally {
+        clearTimeout(timer);
+        cleanup();
       }
-    } catch {
-      // Fall through to cloud relay
-    } finally {
-      clearTimeout(timer);
-      cleanup();
     }
   }
 
   const relayCtl = new AbortController();
-  const relayTimer = setTimeout(() => relayCtl.abort(), 25_000);
+  const relayTimer = setTimeout(() => relayCtl.abort(), mobile ? 18_000 : 8_000);
   const { signal: relaySig, cleanup: relayCleanup } = combineAbortSignals(parentSignal, relayCtl.signal);
   try {
     const res = await fetch(`/api/bridge-relay/providers/${provider}/refresh`, {
@@ -552,6 +582,7 @@ async function fetchSiteTutorLinks(
 }
 
 async function streamBridgeNdjson(opts: {
+  requireComplete?: boolean;
   cfg: LocalBridgeConfig;
   system: string;
   messages: PromptChatMessage[];
@@ -635,6 +666,7 @@ async function streamBridgeNdjson(opts: {
   };
   opts.signal?.addEventListener('abort', onAbort, { once: true });
 
+  let completed = false;
   let buf = '';
   let text = '';
   let think = '';
@@ -666,8 +698,9 @@ async function streamBridgeNdjson(opts: {
         } else if (ev.t === 'delta' && ev.text) {
           text += ev.text;
           opts.onDelta(ev.text);
-        } else if (ev.t === 'done' && ev.model) {
-          model = ev.model;
+        } else if (ev.t === 'done') {
+          completed = true;
+          if(ev.model) model = ev.model;
         } else if (ev.t === 'error') {
           throw new Error(ev.message || '本地客户端执行失败');
         }
@@ -676,6 +709,7 @@ async function streamBridgeNdjson(opts: {
     if (opts.signal?.aborted) {
       throw new Error('aborted');
     }
+    if(opts.requireComplete&&!completed)throw new Error("本地客户端连接中断，请重试。");
     return { text, think, model };
   } finally {
     opts.signal?.removeEventListener('abort', onAbort);
@@ -694,21 +728,30 @@ export async function streamTutorViaBridge(opts: {
 }): Promise<{ text: string; think: string; model: string }> {
   const foundLinks = await fetchSiteTutorLinks(opts.context, opts.messages, opts.signal);
   if (opts.signal?.aborted) throw new Error('aborted');
+  const decision = await streamBridgeNdjson({
+    cfg: opts.cfg, requireComplete:true, system:TUTOR_ROUTER, messages:[{role:'user',content:JSON.stringify({context:opts.context,conversation:opts.messages.map(m=>({role:m.role,text:m.text}))}),images:opts.messages.flatMap(m=>m.images??[])}],
+    jsonMode:true, onDelta:()=>{}, signal:opts.signal,
+  });
+  if(parseTutorRoute(decision.text)==='deny'){
+    opts.onDelta(TUTOR_REFUSAL);
+    return {text:TUTOR_REFUSAL,think:'',model:decision.model};
+  }
   const { system, messages } = buildTutorPrompts(opts.context, opts.messages, foundLinks);
   const out = await streamBridgeNdjson({
-    cfg: opts.cfg,
+    cfg: opts.cfg, requireComplete:true,
     system,
     messages,
     thinkingLevel: opts.thinkingLevel,
     jsonMode: false,
     onModel: opts.onModel,
-    onThink: opts.onThink,
-    onDelta: opts.onDelta,
+    onDelta: ()=>{},
     signal: opts.signal,
   });
   if (!out.text.trim()) {
     throw new Error('本地客户端未返回内容，请检查客户端登录状态后重试。');
   }
+  if(out.think)opts.onThink?.(out.think);
+  opts.onDelta(out.text);
   return out;
 }
 

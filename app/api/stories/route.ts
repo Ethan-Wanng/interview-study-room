@@ -1,6 +1,6 @@
 import {randomUUID} from 'node:crypto';
 import {studyDb} from '@/db/study';
-import {assertSameOrigin,AuthError,hashToken,rateLimit,sessionUser} from '@/lib/site-auth';
+import {assertSameOrigin,AuthError,clientIpKey,hashToken,rateLimit,sessionUser} from '@/lib/site-auth';
 import {currentAdmin} from '@/lib/admin-auth';
 
 export const dynamic='force-dynamic';
@@ -25,31 +25,40 @@ export type StoryItem={
  liked?:boolean;
 };
 
+let tablesReady:Promise<void>|null=null;
 async function ensureTables(){
  const db=studyDb();
- await db.batch([
-  db.prepare(`CREATE TABLE IF NOT EXISTS stories (
-   id TEXT PRIMARY KEY NOT NULL,
-   user_id TEXT NOT NULL DEFAULT '',
-   owner_hash TEXT NOT NULL DEFAULT '',
-   author TEXT NOT NULL DEFAULT '匿名学友',
-   role_tag TEXT NOT NULL DEFAULT '',
-   category TEXT NOT NULL DEFAULT 'journey',
-   quote TEXT NOT NULL DEFAULT '',
-   title TEXT NOT NULL,
-   content TEXT NOT NULL,
-   likes INTEGER NOT NULL DEFAULT 0,
-   featured INTEGER NOT NULL DEFAULT 0,
-   created_at INTEGER NOT NULL,
-   updated_at INTEGER NOT NULL
-  )`),
-  db.prepare(`CREATE TABLE IF NOT EXISTS story_likes (
-   story_id TEXT NOT NULL,
-   voter_key TEXT NOT NULL,
-   created_at INTEGER NOT NULL,
-   PRIMARY KEY(story_id, voter_key)
-  )`),
- ]);
+ if(!tablesReady){
+  tablesReady=db.batch([
+   db.prepare(`CREATE TABLE IF NOT EXISTS stories (
+    id TEXT PRIMARY KEY NOT NULL,
+    user_id TEXT NOT NULL DEFAULT '',
+    owner_hash TEXT NOT NULL DEFAULT '',
+    author TEXT NOT NULL DEFAULT '匿名学友',
+    role_tag TEXT NOT NULL DEFAULT '',
+    category TEXT NOT NULL DEFAULT 'journey',
+    quote TEXT NOT NULL DEFAULT '',
+    title TEXT NOT NULL,
+    content TEXT NOT NULL,
+    likes INTEGER NOT NULL DEFAULT 0,
+    featured INTEGER NOT NULL DEFAULT 0,
+    created_at INTEGER NOT NULL,
+    updated_at INTEGER NOT NULL
+   )`),
+   db.prepare(`CREATE TABLE IF NOT EXISTS story_likes (
+    story_id TEXT NOT NULL,
+    voter_key TEXT NOT NULL,
+    created_at INTEGER NOT NULL,
+    PRIMARY KEY(story_id, voter_key)
+   )`),
+  ]).then(()=>{});
+ }
+ try{
+  await tablesReady;
+ }catch(e){
+  tablesReady=null;
+  throw e;
+ }
  return db;
 }
 
@@ -80,24 +89,18 @@ function cleanText(v:unknown,max:number,label?:string){
  return s;
 }
 
-function resolveVoterKey(req:Request,userId?:string,clientId?:unknown){
+function resolveVoterKey(req:Request,userId?:string){
  if(userId)return 'u:'+userId;
- const cid=typeof clientId==='string'&&/^[A-Za-z0-9_-]{8,64}$/.test(clientId.trim())?clientId.trim():'';
- if(cid)return 'c:'+hashToken(cid);
- const ip=req.headers.get('cf-connecting-ip')||'anon';
- const ua=req.headers.get('user-agent')||'';
- return 'ip:'+hashToken(ip+'|'+ua.slice(0,120));
+ return 'ip:'+hashToken(clientIpKey(req.headers));
 }
 
 export async function GET(req:Request){
  try{
-  const url=new URL(req.url);
-  const clientId=url.searchParams.get('voter')??'';
   const [user,admin]=await Promise.all([
    sessionUser(req.headers).catch(()=>null),
    currentAdmin(req.headers).catch(()=>null),
   ]);
-  const voterKey=resolveVoterKey(req,user?.id,clientId);
+  const voterKey=resolveVoterKey(req,user?.id);
   try{
    const db=await ensureTables();
    const [rows,likedRows]=await Promise.all([
@@ -139,7 +142,7 @@ export async function POST(req:Request){
 
   if(action==='create'){
    try{
-    await rateLimit('story-create:'+(user?.id||req.headers.get('cf-connecting-ip')||'anon'),20);
+    await rateLimit('story-create:'+(user?.id||clientIpKey(req.headers)),20);
    }catch(e){
     if(e instanceof AuthError)throw e;
    }
@@ -230,14 +233,14 @@ export async function POST(req:Request){
 
   if(action==='toggleLike'){
    try{
-    await rateLimit('story-like:'+(user?.id||req.headers.get('cf-connecting-ip')||'anon'),120);
+    await rateLimit('story-like:'+(user?.id||clientIpKey(req.headers)),120);
    }catch(e){
     if(e instanceof AuthError)throw e;
    }
    const id=cleanText(body.id,100,'故事编号');
    const exists=await db.prepare('SELECT id FROM stories WHERE id=?').bind(id).first();
    if(!exists)throw new AuthError('找不到该篇故事。',404);
-   const voterKey=resolveVoterKey(req,user?.id,body.voter);
+   const voterKey=resolveVoterKey(req,user?.id);
    const already=await db.prepare('SELECT 1 FROM story_likes WHERE story_id=? AND voter_key=?').bind(id,voterKey).first();
    let liked=false;
    if(already){

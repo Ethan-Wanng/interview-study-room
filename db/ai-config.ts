@@ -1,5 +1,6 @@
 import {studyDb,dayNow} from './study';
 import {AI_PROVIDERS,DEFAULT_USER_AI_SETTINGS,maskApiKey,providerMeta,type AiProviderId,type RuntimeAiConfig,type UserAiSettings} from '@/lib/ai-config';
+import {decryptApiKey,encryptApiKey} from '@/lib/secret-crypto';
 
 type StoredRow={
  user_id:string;
@@ -51,12 +52,13 @@ export async function getUserAiSettings(userId:string):Promise<UserAiSettings>{
   if(!row)return {...DEFAULT_USER_AI_SETTINGS,usedToday:usage?.count??0};
   const provider=(AI_PROVIDERS.some(p=>p.id===row.provider)?row.provider:'deepseek') as AiProviderId;
   const meta=providerMeta(provider);
+  const plainKey=decryptApiKey(row.api_key);
   return {
-   enabled:Boolean(row.enabled)&&Boolean(row.api_key),
+   enabled:Boolean(row.enabled)&&Boolean(plainKey),
    provider,
    model:row.model||meta.defaultModel,
-   hasKey:Boolean(row.api_key),
-   maskedKey:maskApiKey(row.api_key),
+   hasKey:Boolean(plainKey),
+   maskedKey:maskApiKey(plainKey),
    dailyLimit:Number.isFinite(row.daily_limit)?Math.max(0,row.daily_limit):50,
    maxTokens:Number.isFinite(row.max_tokens)?Math.max(256,Math.min(8192,row.max_tokens)):2048,
    allowTutor:row.allow_tutor!==0,
@@ -69,12 +71,13 @@ export async function getUserAiSettings(userId:string):Promise<UserAiSettings>{
   if(!row)return {...DEFAULT_USER_AI_SETTINGS,usedToday};
   const provider=(AI_PROVIDERS.some(p=>p.id===row.provider)?row.provider:'deepseek') as AiProviderId;
   const meta=providerMeta(provider);
+  const plainKey=decryptApiKey(row.api_key);
   return {
-   enabled:Boolean(row.enabled)&&Boolean(row.api_key),
+   enabled:Boolean(row.enabled)&&Boolean(plainKey),
    provider,
    model:row.model||meta.defaultModel,
-   hasKey:Boolean(row.api_key),
-   maskedKey:maskApiKey(row.api_key),
+   hasKey:Boolean(plainKey),
+   maskedKey:maskApiKey(plainKey),
    dailyLimit:row.daily_limit,
    maxTokens:row.max_tokens,
    allowTutor:row.allow_tutor!==0,
@@ -108,8 +111,9 @@ export async function saveUserAiSettings(
  try{
   const db=await ensureTables();
   const existing=await db.prepare('SELECT api_key FROM user_ai_configs WHERE user_id=?').bind(userId).first<{api_key:string}>();
-  const finalKey=input.apiKey===undefined?(existing?.api_key??''):input.apiKey.trim();
-  const enabled=input.enabled&&Boolean(finalKey)?1:0;
+  const plainKey=input.apiKey===undefined?decryptApiKey(existing?.api_key??''):input.apiKey.trim();
+  const enabled=input.enabled&&Boolean(plainKey)?1:0;
+  const encryptedKey=plainKey?encryptApiKey(plainKey):'';
   await db.prepare(`INSERT INTO user_ai_configs(user_id,enabled,provider,model,api_key,daily_limit,max_tokens,allow_tutor,allow_grade,updated_at)
    VALUES(?,?,?,?,?,?,?,?,?,?)
    ON CONFLICT(user_id) DO UPDATE SET
@@ -122,18 +126,19 @@ export async function saveUserAiSettings(
     allow_tutor=excluded.allow_tutor,
     allow_grade=excluded.allow_grade,
     updated_at=excluded.updated_at`)
-   .bind(userId,enabled,input.provider,model,finalKey,dailyLimit,maxTokens,allowTutor,allowGrade,now)
+   .bind(userId,enabled,input.provider,model,encryptedKey,dailyLimit,maxTokens,allowTutor,allowGrade,now)
    .run();
  }catch{
   const existing=memConfigs.get(userId);
-  const finalKey=input.apiKey===undefined?(existing?.api_key??''):input.apiKey.trim();
-  const enabled=input.enabled&&Boolean(finalKey)?1:0;
+  const plainKey=input.apiKey===undefined?decryptApiKey(existing?.api_key??''):input.apiKey.trim();
+  const enabled=input.enabled&&Boolean(plainKey)?1:0;
+  const encryptedKey=plainKey?encryptApiKey(plainKey):'';
   memConfigs.set(userId,{
    user_id:userId,
    enabled,
    provider:input.provider,
    model,
-   api_key:finalKey,
+   api_key:encryptedKey,
    daily_limit:dailyLimit,
    max_tokens:maxTokens,
    allow_tutor:allowTutor,
@@ -159,7 +164,13 @@ export async function prepareCustomAi(userId:string,scene:'tutor'|'grade'):Promi
  }catch{
   row=memConfigs.get(userId)??null;
  }
- if(!row||!row.enabled||!row.api_key)return {mode:'site'};
+ const plainKey=row?decryptApiKey(row.api_key):'';
+ if(!row||!row.enabled||!plainKey)return {mode:'site'};
+ if(!row.api_key.startsWith('enc:v1:')){
+  try{
+   void studyDb().prepare('UPDATE user_ai_configs SET api_key=? WHERE user_id=?').bind(encryptApiKey(plainKey),userId).run().catch(()=>{});
+  }catch{}
+ }
  // 检查用户自己设置的场景限制
  if(scene==='tutor'&&row.allow_tutor===0){
   return {mode:'blocked',remaining:0,message:'你在「AI 设置」中已限制专属 API 不用于「AI 老师问答」。可在 AI 设置中开启该权限，或关闭专属 API 改用站点默认模型。'};
@@ -187,7 +198,7 @@ export async function prepareCustomAi(userId:string,scene:'tutor'|'grade'):Promi
    }
    return {
     mode:'custom',
-    config:{provider,model:row.model||meta.defaultModel,apiKey:row.api_key,maxTokens,isCustom:true},
+    config:{provider,model:row.model||meta.defaultModel,apiKey:plainKey,maxTokens,isCustom:true},
     remaining:Math.max(0,limit-usedRow.count),
     refund:async()=>{await db.prepare('UPDATE user_ai_usage SET count=MAX(count-1,0) WHERE user_id=? AND day=?').bind(userId,day).run().catch(()=>{})},
    };
@@ -197,7 +208,7 @@ export async function prepareCustomAi(userId:string,scene:'tutor'|'grade'):Promi
    ).bind(userId,day).first<{count:number}>();
    return {
     mode:'custom',
-    config:{provider,model:row.model||meta.defaultModel,apiKey:row.api_key,maxTokens,isCustom:true},
+    config:{provider,model:row.model||meta.defaultModel,apiKey:plainKey,maxTokens,isCustom:true},
     remaining:999,
     refund:async()=>{await db.prepare('UPDATE user_ai_usage SET count=MAX(count-1,0) WHERE user_id=? AND day=?').bind(userId,day).run().catch(()=>{})},
    };
@@ -214,7 +225,7 @@ export async function prepareCustomAi(userId:string,scene:'tutor'|'grade'):Promi
   memUsage.set(k,cur+1);
   return {
    mode:'custom',
-   config:{provider,model:row.model||meta.defaultModel,apiKey:row.api_key,maxTokens,isCustom:true},
+   config:{provider,model:row.model||meta.defaultModel,apiKey:plainKey,maxTokens,isCustom:true},
    remaining:limit>0?Math.max(0,limit-(cur+1)):999,
    refund:async()=>{memUsage.set(k,Math.max(0,(memUsage.get(k)??1)-1))},
   };

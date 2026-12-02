@@ -55,7 +55,25 @@ export class DriverProcessPool {
   return Promise.all(
    ordered.map(async d => {
     this.touch(d.id);
-    return d.detect(false);
+    let timer: ReturnType<typeof setTimeout> | null = null;
+    try {
+     return await Promise.race([
+      d.detect(false),
+      new Promise<ProviderDetection>(resolve => {
+       timer = setTimeout(() => {
+        resolve({
+         id: d.id,
+         name: d.name,
+         status: 'error',
+         models: [],
+         errorMessage: `${d.name} 探测超时，请点刷新重试`,
+        });
+       }, 10_000);
+      }),
+     ]);
+    } finally {
+     if (timer) clearTimeout(timer);
+    }
    }),
   );
  }

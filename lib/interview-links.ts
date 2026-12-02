@@ -3,6 +3,8 @@ import {goLevels} from '@/content/go-journey';
 import {goInterviewByLevel} from '@/content/go-links';
 import {backendLevels} from '@/content/backend-journey';
 import {backendInterviewByLevel} from '@/content/backend-links';
+import {backendDbLevels,backendDbInterviewByLevel} from '@/content/backend-db-journey';
+import {backendMsLevels,backendMsInterviewByLevel} from '@/content/backend-ms-journey';
 import {aiLevels} from '@/content/ai-journey';
 import {interviewByLevel as aiInterviewByLevel} from '@/content/ai-links';
 import {frontendLevels} from '@/content/frontend-journey';
@@ -18,12 +20,18 @@ export const courseOfTrack:Record<string,{href:string;name:[string,string];icon:
  'ai-development':{href:'/learn/ai',name:['AI 开发','AI development'],icon:'🤖'},
  frontend:{href:'/learn/frontend',name:['前端开发','Frontend development'],icon:'🎨'},
 };
-const courses:[string,{id:string;title:string;lessons:AiLesson[]}[],Record<string,string[]>][]=[
- ['go',goLevels,goInterviewByLevel],['backend',backendLevels,backendInterviewByLevel],['ai-development',aiLevels,aiInterviewByLevel],['frontend',frontendLevels,frontendInterviewByLevel]];
+const courses:[string,string,[string,string],{id:string;title:string;lessons:AiLesson[]}[],Record<string,string[]>][]=[
+ ['go','/learn/go',courseOfTrack.go.name,goLevels,goInterviewByLevel],
+ ['backend','/learn/backend-db',['后端 · MySQL 数据库','Backend · MySQL'],backendDbLevels,backendDbInterviewByLevel],
+ ['backend','/learn/backend-ms',['后端 · 微服务与云原生','Backend · Microservices'],backendMsLevels,backendMsInterviewByLevel],
+ ['backend','/learn/backend',courseOfTrack.backend.name,backendLevels,backendInterviewByLevel],
+ ['ai-development','/learn/ai',courseOfTrack['ai-development'].name,aiLevels,aiInterviewByLevel],
+ ['frontend','/learn/frontend',courseOfTrack.frontend.name,frontendLevels,frontendInterviewByLevel],
+];
 
 // 面试题 id → 讲到它的第一关。传入面试题的题目和答案时，链接会直接指到这一关里最相关的那张学习卡片（&card=N），而不只是关卡开头。
 export function levelLinks(questions:{id:string;title:string;blocks:{text:string}[]}[]=[]):Record<string,LevelLink>{const out:Record<string,LevelLink>={},text=new Map(questions.map(q=>[q.id,q.title+'\n'+q.title+'\n'+q.blocks.map(b=>b.text).join('\n').slice(0,600)]));
- for(const [track,levels,byLevel] of courses){const c=courseOfTrack[track];
+ for(const [,href,courseName,levels,byLevel] of courses){
   levels.forEach((l,i)=>{for(const id of byLevel[l.id]??[]){if(out[id])continue;const t=text.get(id),card=t?rankCard(l.lessons,t).index:-1;
-   out[id]={href:`${c.href}?level=${encodeURIComponent(l.id)}${card>=0?'&card='+(card+1):''}`,course:c.name,level:i+1,title:l.title}}})}
+   out[id]={href:`${href}?level=${encodeURIComponent(l.id)}${card>=0?'&card='+(card+1):''}`,course:courseName,level:i+1,title:l.title}}})}
  return out}

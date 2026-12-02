@@ -858,9 +858,12 @@ export default function ProjectDrillClient({
   };
  }, [proj, currentLesson]);
 
- const backHref = activeTopic
+ const backHref = initialId && activeTopic
   ? `/interview/jd-research?id=${encodeURIComponent(activeTopic.id)}&tab=resume`
-  : '/interview/jd-research';
+  : '/interview';
+ const backLabel = initialId && activeTopic
+  ? L('返回参考简历', 'Back to Resume')
+  : L('返回面试', 'Back to Interview');
 
  const practiceHref = activeTopic
   ? `/interview/project-drill?id=${encodeURIComponent(activeTopic.id)}&proj=${safeProjIdx}&tab=practice&q=${safeQuizIdx}`
@@ -890,7 +893,7 @@ export default function ProjectDrillClient({
     <div className="arch-top">
      <a href={backHref} className="arch-back">
       <ArrowLeft size={16} />
-      <span>{L('返回参考简历', 'Back to Resume')}</span>
+      <span>{backLabel}</span>
      </a>
      <div className="pdr-top-right">
       {topicList.length > 1 && (

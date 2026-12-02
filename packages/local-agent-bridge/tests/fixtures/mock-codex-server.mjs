@@ -1,3 +1,4 @@
+import fs from 'node:fs';
 import readline from 'node:readline';
 
 if (process.argv.includes('--version')) {
@@ -54,6 +55,14 @@ rl.on('line', line => {
    });
    return;
   }
+  if (mode === 'model_list_flaky') {
+   send({
+    jsonrpc: '2.0',
+    id: msg.id,
+    error: { code: -32603, message: 'upstream model/list timeout' },
+   });
+   return;
+  }
   send({
    jsonrpc: '2.0',
    id: msg.id,
@@ -94,6 +103,13 @@ rl.on('line', line => {
  }
 
  if (msg.method === 'thread/start') {
+  const onceCrashFile = process.env.MOCK_CODEX_CRASH_ONCE_FILE;
+  if (onceCrashFile && fs.existsSync(onceCrashFile)) {
+   try {
+    fs.rmSync(onceCrashFile, { force: true });
+   } catch {}
+   process.exit(1);
+  }
   lastThreadParams = msg.params;
   send({
    jsonrpc: '2.0',

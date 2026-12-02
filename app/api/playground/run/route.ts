@@ -1,10 +1,32 @@
-import {assertSameOrigin,AuthError,rateLimit,sessionUser} from '@/lib/site-auth';
+import {assertSameOrigin,AuthError,clientIpKey,rateLimit,sessionUser} from '@/lib/site-auth';
+import {readPromptCache,sha256Hex,writePromptCache} from '@/lib/prompt-cache';
 import type {PlaygroundLang} from '@/lib/playground-bridge';
 
 export const dynamic='force-dynamic';
 const noCache={'Cache-Control':'no-store'};
 const MAX_CODE=50_000;
 const RUN_TIMEOUT_MS=16_000;
+const MEM_CACHE_TTL_MS=5*60_000;
+const D1_CACHE_TTL_MS=10*60_000;
+const runMemCache=new Map<string,{at:number;value:RunResponse}>();
+
+function getMemCachedRun(key:string):RunResponse|null{
+ const hit=runMemCache.get(key);
+ if(!hit)return null;
+ if(Date.now()-hit.at>MEM_CACHE_TTL_MS){
+  runMemCache.delete(key);
+  return null;
+ }
+ return {...hit.value,durationMs:0};
+}
+
+function setMemCachedRun(key:string,value:RunResponse){
+ if(runMemCache.size>=64){
+  const oldest=runMemCache.keys().next().value;
+  if(oldest)runMemCache.delete(oldest);
+ }
+ runMemCache.set(key,{at:Date.now(),value});
+}
 
 type RunEvent={message:string;kind:'stdout'|'stderr';delayNs:number};
 type RunResponse={
@@ -216,43 +238,60 @@ export async function POST(req:Request){
   if(code.length>MAX_CODE)throw new AuthError(`代码不能超过 ${MAX_CODE} 个字符。`,400);
 
   const user=await sessionUser(req.headers).catch(()=>null);
+  const runLimit=user&&!user.is_guest?120:30;
   try{
-   await rateLimit('pg-run:'+(user?.id||req.headers.get('cf-connecting-ip')||'anon'),120);
+   await rateLimit('pg-run:'+(user?.id||clientIpKey(req.headers)),runLimit);
   }catch(e){
    if(e instanceof AuthError)throw e;
   }
 
   const started=performance.now();
+  const isCacheableLang=lang==='go'||lang==='rust'||lang==='python'||lang==='java';
+  const cacheKey=isCacheableLang?'pg-run-v1:'+(await sha256Hex([lang,code])):'';
+  if(cacheKey){
+   const memHit=getMemCachedRun(cacheKey);
+   if(memHit)return Response.json(memHit,{headers:noCache});
+   const dbHit=await readPromptCache<RunResponse>(cacheKey).catch(()=>null);
+   if(dbHit?.payload){
+    setMemCachedRun(cacheKey,dbHit.payload);
+    return Response.json({...dbHit.payload,durationMs:Math.round(performance.now()-started)},{headers:noCache});
+   }
+  }
+
+  let res:RunResponse|null=null;
   if(lang==='go'){
-   return Response.json(await runGo(code,started),{headers:noCache});
-  }
-  if(lang==='rust'){
-   return Response.json(await runRust(code,started),{headers:noCache});
-  }
-  if(lang==='python'){
-   const res=await runGodbolt(
+   res=await runGo(code,started);
+  }else if(lang==='rust'){
+   res=await runRust(code,started);
+  }else if(lang==='python'){
+   res=await runGodbolt(
     [{id:'python314',label:'Python 3.14'},{id:'python312',label:'Python 3.12'}],
     'python',
     code,
     started,
     s=>s.replace(/\/app\/output\.s|example\.py/g,'main.py'),
    );
-   return Response.json(res,{headers:noCache});
-  }
-  if(lang==='java'){
+  }else if(lang==='java'){
    // Godbolt 将源码保存为 example.java 且默认 stdout 编码为 US-ASCII：
    // 1. 剥离顶层 public 修饰符（保留等宽空格以维持行号列号），支持直接写 public class Main；
    // 2. 在入口类花括号后同排注入 UTF-8 PrintStream，确保中文输出正常而不改变任何行号。
    const noPublic=code.replace(/^(\s*)public(\s+(?:final\s+|abstract\s+)?class\b)/gm,'$1      $2');
    const utf8Block=' static{System.setOut(new java.io.PrintStream(System.out,true,java.nio.charset.StandardCharsets.UTF_8));System.setErr(new java.io.PrintStream(System.err,true,java.nio.charset.StandardCharsets.UTF_8));}';
    const normalized=noPublic.replace(/((?:^|\n)[ \t]*(?:final\s+|abstract\s+)?class\s+\w+[^{]*\{)/,`$1${utf8Block}`);
-   const res=await runGodbolt(
+   res=await runGodbolt(
     [{id:'java2102',label:'OpenJDK 21'},{id:'java2502',label:'OpenJDK 25'}],
     'java',
     normalized,
     started,
     s=>s.replace(/<source>:|example\.java:/g,'Main.java:'),
    );
+  }
+
+  if(res){
+   if(cacheKey&&(res.ok||Boolean(res.compileErrors))){
+    setMemCachedRun(cacheKey,res);
+    void writePromptCache(cacheKey,'playground-run',res.runner,res,D1_CACHE_TTL_MS).catch(()=>{});
+   }
    return Response.json(res,{headers:noCache});
   }
 

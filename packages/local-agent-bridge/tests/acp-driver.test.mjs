@@ -28,7 +28,7 @@ test('ACP driver handles Antigravity models, permission denial, images, jsonMode
  const running = await startBridgeServer({ port: 0, token, pool });
 
  try {
-  const sandbox = ensureEmptySandboxDir();
+  const sandbox = ensureEmptySandboxDir(undefined, 'antigravity');
 
   // Detect providers
   const provRes = await fetch(`${running.url}/v1/providers`, {

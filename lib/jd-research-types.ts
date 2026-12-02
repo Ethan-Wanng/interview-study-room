@@ -62,11 +62,19 @@ export type JdProjectDrill = {
  model?: string;
 };
 
+export type JdResumeGapItem = {
+ requirement: string;
+ status: 'matched' | 'partial' | 'missing';
+ advice: string;
+ siteLinks?: JdSiteLink[];
+};
+
 export type JdResumeProject = {
  name: string;
  role: string;
  period?: string;
  stack: string[];
+ beforeSummary?: string;
  background: string;
  actions: string[];
  results: string[];
@@ -75,6 +83,9 @@ export type JdResumeProject = {
 };
 
 export type JdReferenceResume = {
+ mode?: 'rewrite' | 'template';
+ matchScore?: number;
+ gaps?: JdResumeGapItem[];
  targetRole: string;
  positioning: string;
  techStack: JdResumeSkillGroup[];
@@ -93,7 +104,35 @@ export type JdResearchReport = {
  roadmap: JdRoadmapStep[];
  questions: JdQuestionItem[];
  resume?: JdReferenceResume;
+ templateResume?: JdReferenceResume;
+ tailoredResume?: JdReferenceResume;
 };
+
+/**
+ * Keep both the JD Reference Template and Tailored Rewrite independently persisted on the report
+ * while setting `report.resume` as the active displayed slot.
+ */
+export function applyDualResumeSlot(report: JdResearchReport, nextResume: JdReferenceResume): JdResearchReport {
+ const prevTemplate =
+  report.templateResume ??
+  (report.resume && report.resume.mode !== 'rewrite' ? report.resume : undefined);
+ const prevTailored =
+  report.tailoredResume ??
+  (report.resume && report.resume.mode === 'rewrite' ? report.resume : undefined);
+ return {
+  ...report,
+  resume: nextResume,
+  ...(nextResume.mode === 'rewrite'
+   ? {
+      tailoredResume: nextResume,
+      ...(prevTemplate ? { templateResume: prevTemplate } : {}),
+     }
+   : {
+      templateResume: nextResume,
+      ...(prevTailored ? { tailoredResume: prevTailored } : {}),
+     }),
+ };
+}
 
 export type JdStageKey = 'profile' | 'roadmap' | 'quizzes' | 'questions';
 
@@ -176,6 +215,22 @@ function formatStudyQuizMarkdown(qz: AiQuiz, idx: number): string[] {
 
 function formatResumeSectionsMarkdown(resume: JdReferenceResume, headingPrefix = '##'): string[] {
  const lines: string[] = [];
+ if (typeof resume.matchScore === 'number' || resume.gaps?.length) {
+  lines.push('', `${headingPrefix} 差距诊断`);
+  if (typeof resume.matchScore === 'number') {
+   lines.push('', `- **岗位匹配度**：${resume.matchScore}%`);
+  }
+  if (resume.gaps?.length) {
+   const statusLabel: Record<JdResumeGapItem['status'], string> = {
+    matched: '已匹配',
+    partial: '待深化',
+    missing: '缺失',
+   };
+   for (const g of resume.gaps) {
+    lines.push(`- **[${statusLabel[g.status]}] ${g.requirement}**：${g.advice}`);
+   }
+  }
+ }
  if (resume.positioning) {
   lines.push('', `${headingPrefix} 个人定位`, '', resume.positioning);
  }
@@ -191,6 +246,7 @@ function formatResumeSectionsMarkdown(resume: JdReferenceResume, headingPrefix =
   for (const proj of resume.projects) {
    const meta = [proj.role, proj.period].filter(Boolean).join(' · ');
    lines.push('', `${headingPrefix}# ${proj.name}${meta ? `（${meta}）` : ''}`);
+   if (proj.beforeSummary) lines.push(`- **原版诊断**：${proj.beforeSummary}`);
    if (proj.stack.length) lines.push(`- **技术栈**：${proj.stack.join(' / ')}`);
    if (proj.background) lines.push(`- **项目背景**：${proj.background}`);
    if (proj.actions.length) {
@@ -211,7 +267,8 @@ function formatResumeSectionsMarkdown(resume: JdReferenceResume, headingPrefix =
 }
 
 export function resumeToMarkdown(resume: JdReferenceResume): string {
- const lines: string[] = [`# 参考简历 · ${resume.targetRole}`, ...formatResumeSectionsMarkdown(resume, '##')];
+ const prefix = resume.mode === 'rewrite' ? '简历诊断与改写' : '参考简历';
+ const lines: string[] = [`# ${prefix} · ${resume.targetRole}`, ...formatResumeSectionsMarkdown(resume, '##')];
  return lines.join('\n').trim();
 }
 

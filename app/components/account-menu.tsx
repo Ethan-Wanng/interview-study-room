@@ -1,105 +1,16 @@
 'use client';
-import {useGlobalAiModel,useModelThinkingLevel} from '../ai/thinking-pref';
-import {useAiConfigStatus} from '../ai/ai-settings';
-import {providerMeta} from '@/lib/ai-config';
-import {getGlobalThinkingSpec,THINKING_META,type ModelThinkingSpec} from '@/lib/thinking';
-import {hasBridgeTransport,LOCAL_PROVIDER_LABEL,useLocalBridgeConfig} from '@/lib/local-bridge-config';
-import {TUTOR_MODELS} from '@/lib/tutor-types';
-function ProxyLinkRow({L}:{L:(zh:string,en:string)=>string}){
- return (
-  <div className="settings-row">
-   <span className="settings-label">{L('网络代理','Proxy')}</span>
-   <a href="https://huarun.win/" target="_blank" rel="noopener noreferrer" className="button secondary settings-proxy-link">
-    <span>huarun.win</span>
-    <ExternalLink size={13}/>
-   </a>
-  </div>
- );
-}
-function GlobalModelRow({L,isGuest}:{L:(zh:string,en:string)=>string;isGuest:boolean}){
- const [model,setModel]=useGlobalAiModel();
- const {status}=useAiConfigStatus();
- const [localCfg]=useLocalBridgeConfig();
- const localReady=Boolean(localCfg.enabled&&hasBridgeTransport(localCfg));
- const customOn=Boolean(!isGuest&&!status?.isGuest&&status?.settings?.enabled&&status?.settings?.hasKey);
- const customLabel=customOn&&status?.settings
-  ?`${providerMeta(status.settings.provider).badge} · ${status.settings.model||providerMeta(status.settings.provider).defaultModel}`
-  :'';
- const value=(model==='custom'&&!customOn)||(model==='local'&&!localReady)?'auto':model;
- return (
-  <div className="settings-row">
-   <span className="settings-label">{L('AI 模型','AI model')}</span>
-   <select
-    className="theme-select settings-theme-select"
-    value={value}
-    onChange={e=>setModel(e.target.value)}
-    aria-label={L('AI 模型','AI model')}
-   >
-    <option value="auto">
-     {localReady
-      ?L(`自动（本地 ${LOCAL_PROVIDER_LABEL[localCfg.provider]}）`,`Auto (Local ${LOCAL_PROVIDER_LABEL[localCfg.provider]})`)
-      :L('自动（DeepSeek）','Auto (DeepSeek)')}
-    </option>
-    {localReady&&<option value="local">{L(`本地：${LOCAL_PROVIDER_LABEL[localCfg.provider]}`,`Local: ${LOCAL_PROVIDER_LABEL[localCfg.provider]}`)}</option>}
-    {customOn&&<option value="custom">{L(`专属 API（${customLabel}）`,`Custom (${customLabel})`)}</option>}
-    {TUTOR_MODELS.map(m=>(
-     <option key={m.id} value={m.id}>{L(m.label[0],m.label[1])}</option>
-    ))}
-   </select>
-  </div>
- );
-}
-function ModelThinkingSeg({title,scopeKey,spec,L}:{title:string;scopeKey:string;spec:ModelThinkingSpec;L:(zh:string,en:string)=>string}){
- const [thinking,setThinking]=useModelThinkingLevel(scopeKey,spec);
- return (
-  <div className="settings-think-item">
-   <span className="settings-think-name">{title}</span>
-   <div className="settings-seg compact" style={{gridTemplateColumns:`repeat(${spec.levels.length},minmax(0,1fr))`}} role="group" aria-label={title}>
-    {spec.levels.map(lv=>{
-     const m=THINKING_META[lv],isDef=lv===spec.defaultLevel;
-     return (
-      <button key={lv} type="button" className={thinking===lv?'on':''} title={L(m.hintZh,m.hintEn)+(isDef?L('（该模型默认挡位）',' (model default)'):'')} onClick={()=>setThinking(lv)}>
-       <span>{L(m.shortZh,m.shortEn)}</span>
-       {isDef&&<em className="ai-think-def">{L('默认','def')}</em>}
-      </button>
-     );
-    })}
-   </div>
-  </div>
- );
-}
-function ThinkingLevelRow({L,isGuest}:{L:(zh:string,en:string)=>string;isGuest:boolean}){
- const [globalModel]=useGlobalAiModel();
- const [localCfg]=useLocalBridgeConfig();
- const {status}=useAiConfigStatus();
- const customOn=Boolean(!isGuest&&!status?.isGuest&&status?.settings?.enabled&&status?.settings?.hasKey);
- const customCfg=customOn&&status?.settings?{provider:status.settings.provider,model:status.settings.model}:null;
- const localActive=Boolean(localCfg.enabled&&hasBridgeTransport(localCfg));
- const active=getGlobalThinkingSpec(globalModel,customCfg,localActive?localCfg:null,isGuest);
- if(active.spec.locked)return null;
- const modelName=
-  (globalModel==='local'||(globalModel==='auto'&&localActive))&&localActive
-   ?LOCAL_PROVIDER_LABEL[localCfg.provider]
-   :globalModel==='custom'&&customCfg
-    ?providerMeta(customCfg.provider).badge
-    :(TUTOR_MODELS.find(m=>m.id===globalModel)?.label[0]??'DeepSeek V4.1 Flash');
- return (
-  <div className="settings-row settings-row-col">
-   <ModelThinkingSeg title={L(`思考强度 · ${modelName}`,`Thinking · ${modelName}`)} scopeKey={active.scopeKey} spec={active.spec} L={L}/>
-  </div>
- );
-}
 import {useEffect,useRef,useState,type ChangeEvent,type CSSProperties} from 'react';
-import {AudioLines,Camera,ExternalLink,Lightbulb,LightbulbOff,LogIn,LogOut,RotateCcw,Settings,ShieldCheck,Sparkles} from 'lucide-react';
+import {AudioLines,Camera,Code2,HeartHandshake,History,Info,Lightbulb,LightbulbOff,LogIn,LogOut,MessageSquarePlus,RotateCcw,Settings,ShieldCheck,Sparkles} from 'lucide-react';
 import {Dialog,DialogContent,DialogDescription,DialogHeader,DialogTitle,DialogTrigger} from '@/components/ui/dialog';
-import {NoticeBell as Bell,VersionLog} from './notices';
+import {NoticeBell as Bell} from './notices';
 import {AnimationDownloadMenu} from './animation-download-menu';
+import {buildFeedbackHref} from './feedback-fab';
 import {useI18n} from './i18n';
 import {ThemeSelect} from './theme-control';
 import {setGlassPreference,setLampPreference,useAppearance} from './appearance';
 import {clearAvatar,processAvatarFile,saveAvatar,useAvatar,UserAvatar} from './avatar';
 
-const NoticeBell=()=><><AnimationDownloadMenu/><VersionLog/><Bell/></>;
+const NoticeBell=()=><><AnimationDownloadMenu/><Bell/></>;
 const GLASS_PRESETS=[
  {v:0,zh:'实底',en:'Solid'},
  {v:30,zh:'磨砂',en:'Frosted'},
@@ -159,6 +70,11 @@ export default function AccountMenu({username}:{username:string}){
   }catch(e){setMessage((e as Error).message);setBusy(false)}
  }
 
+ function openFeedback(){
+  const p=window.location.pathname+window.location.search;
+  window.open(buildFeedbackHref(p),'_blank','noopener');
+ }
+
  return <>
   <NoticeBell/>
   <Dialog>
@@ -188,7 +104,6 @@ export default function AccountMenu({username}:{username:string}){
       </button>
       <div className="settings-avatar-info">
        <strong>{username||L('游客模式','Guest')}</strong>
-       <small>{avatar?L('已设置自定义头像（点击可更换）','Custom avatar active (tap to change)'):L('未设置头像时默认显示开头字母大写','Defaults to capitalized initial when unset')}</small>
       </div>
       <div className="settings-avatar-actions">
        <button type="button" className="button secondary settings-avatar-btn" disabled={avatarBusy} onClick={()=>fileInput.current?.click()}>{avatarBusy?L('处理中…','Saving…'):L('更换头像','Change')}</button>
@@ -217,13 +132,10 @@ export default function AccountMenu({username}:{username:string}){
       <span className="settings-label">{L('背景配色','Background theme')}</span>
       <ThemeSelect className="theme-select settings-theme-select"/>
      </div>
-     <ProxyLinkRow L={L}/>
-     <GlobalModelRow L={L} isGuest={!username}/>
-     <ThinkingLevelRow L={L} isGuest={!username}/>
 
      <div className="settings-glass">
       <div className="settings-glass-head">
-       <span className="settings-label"><Sparkles size={14}/>{L('玻璃透明度（iOS 26 风格）','Liquid Glass transparency')}</span>
+       <span className="settings-label"><Sparkles size={14}/>{L('玻璃透明度','Glass opacity')}</span>
        <strong>{glass}%</strong>
       </div>
       <input
@@ -234,12 +146,19 @@ export default function AccountMenu({username}:{username:string}){
        value={glass}
        onChange={e=>setGlassPreference(Number(e.target.value))}
        style={{'--slider-pct':`${glass}%`} as CSSProperties}
-       aria-label={L('玻璃透明度','Liquid Glass transparency')}
+       aria-label={L('玻璃透明度','Glass opacity')}
       />
       <div className="settings-presets">
        {GLASS_PRESETS.map(p=><button key={p.v} type="button" className={glass===p.v?'on':''} onClick={()=>setGlassPreference(p.v)}>{L(p.zh,p.en)}</button>)}
       </div>
-      
+     </div>
+
+     <div className="settings-quick-links" aria-label={L('常用工具与信息','Tools & info')}>
+      <a href="/playground" className="settings-quick-link"><Code2 size={14}/><span>{L('代码操场','Playground')}</span></a>
+      <a href="/stories" className="settings-quick-link"><HeartHandshake size={14}/><span>{L('学友故事','Stories')}</span></a>
+      <button type="button" className="settings-quick-link" onClick={openFeedback}><MessageSquarePlus size={14}/><span>{L('问题反馈','Feedback')}</span></button>
+      <a href="/releases" className="settings-quick-link"><History size={14}/><span>{L('版本记录','Releases')}</span></a>
+      <a href="/about" className="settings-quick-link"><Info size={14}/><span>{L('关于','About')}</span></a>
      </div>
     </div>
 

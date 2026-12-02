@@ -92,6 +92,22 @@ export function HeaderAiButton(){
 // Markdown 显示：规范解析围栏代码块（带语言标签与一键复制，横向滚动不折行破坏缩进）、标题、列表、行内代码、**加粗**、站内链接（/xxx）与外部安全链接（https://xxx）。
 const linkRe=/\[([^\]\n]+)\]\(([^)\s]+)\)/;
 const BARE_URL_RE=/https?:\/\/[^\s<>"'`\u4e00-\u9fff]+/g;
+function withBackParam(targetHref:string,rawBack:string):string{
+ if(!rawBack||!targetHref.startsWith('/')||targetHref.startsWith('//'))return targetHref;
+ try{
+  const backUrl=new URL(rawBack,'http://local');
+  backUrl.searchParams.delete('back');
+  const cleanBack=backUrl.pathname+backUrl.search+backUrl.hash;
+  if(!cleanBack)return targetHref;
+  const targetUrl=new URL(targetHref,'http://local');
+  if(targetUrl.searchParams.has('back'))return targetHref;
+  const cleanTarget=targetUrl.pathname+targetUrl.search+targetUrl.hash;
+  if(cleanBack===cleanTarget)return targetHref;
+  targetUrl.searchParams.set('back',cleanBack);
+  return targetUrl.pathname+targetUrl.search+targetUrl.hash;
+ }catch{return targetHref}
+}
+type LinkOpts={resolveHref?:(href:string)=>string;onInternalNavigate?:()=>void};
 function renderTextWithBareUrls(s:string,keyPrefix:string){
  const out:React.ReactNode[]=[];
  let last=0;
@@ -114,31 +130,35 @@ function renderTextWithBareUrls(s:string,keyPrefix:string){
  return out;
 }
 function inlineCode(s:string){return s.split(/(`[^`\n]+`)/g).map((p,i)=>p.startsWith('`')&&p.endsWith('`')&&p.length>2?<code key={i}>{p.slice(1,-1)}</code>:<Fragment key={i}>{renderTextWithBareUrls(p,`ic${i}`)}</Fragment>)}
-function renderInlineTokens(s:string,keyPrefix=''):React.ReactNode[]{
+function renderInlineTokens(s:string,keyPrefix='',linkOpts?:LinkOpts):React.ReactNode[]{
  return s.split(/(`[^`\n]+`|\[[^\]\n]+\]\([^)\s]+\))/g).map((p,i)=>{
   if(p.startsWith('`')&&p.endsWith('`')&&p.length>2)return <code key={`${keyPrefix}-c-${i}`}>{p.slice(1,-1)}</code>;
   const link=p.match(linkRe);
   if(link&&link[0]===p){
    const safe=classifySafeHref(link[2]);
    if(safe){
-    return safe.external
-     ?<a key={`${keyPrefix}-a-${i}`} className="tutor-link tutor-ext-link" href={safe.href} target="_blank" rel="noopener noreferrer">{inlineCode(link[1])}<ArrowUpRight size={12} aria-hidden="true"/></a>
-     :<a key={`${keyPrefix}-a-${i}`} className="tutor-link" href={safe.href}>{inlineCode(link[1])}</a>;
+    if(safe.external){
+     return <a key={`${keyPrefix}-a-${i}`} className="tutor-link tutor-ext-link" href={safe.href} target="_blank" rel="noopener noreferrer">{inlineCode(link[1])}<ArrowUpRight size={12} aria-hidden="true"/></a>;
+    }
+    const href=linkOpts?.resolveHref?linkOpts.resolveHref(safe.href):safe.href;
+    return <a key={`${keyPrefix}-a-${i}`} className="tutor-link" href={href} onClick={linkOpts?.onInternalNavigate}>{inlineCode(link[1])}</a>;
    }
   }
   return <Fragment key={`${keyPrefix}-p-${i}`}>{renderTextWithBareUrls(p,`${keyPrefix}u${i}`)}</Fragment>;
  });
 }
-function inline(s:string){return s.split(/(`[^`\n]+`|\*\*[^*\n]+\*\*|\[[^\]\n]+\]\([^)\s]+\))/g).map((p,i)=>{
+function inline(s:string,linkOpts?:LinkOpts){return s.split(/(`[^`\n]+`|\*\*[^*\n]+\*\*|\[[^\]\n]+\]\([^)\s]+\))/g).map((p,i)=>{
  if(p.startsWith('`')&&p.endsWith('`')&&p.length>2)return <code key={i}>{p.slice(1,-1)}</code>;
- if(p.startsWith('**')&&p.endsWith('**')&&p.length>4)return <b key={i}>{renderInlineTokens(p.slice(2,-2),`b${i}`)}</b>;
+ if(p.startsWith('**')&&p.endsWith('**')&&p.length>4)return <b key={i}>{renderInlineTokens(p.slice(2,-2),`b${i}`,linkOpts)}</b>;
  const link=p.match(linkRe);
  if(link&&link[0]===p){
   const safe=classifySafeHref(link[2]);
   if(safe){
-   return safe.external
-    ?<a key={i} className="tutor-link tutor-ext-link" href={safe.href} target="_blank" rel="noopener noreferrer">{inlineCode(link[1])}<ArrowUpRight size={12} aria-hidden="true"/></a>
-    :<a key={i} className="tutor-link" href={safe.href}>{inlineCode(link[1])}</a>;
+   if(safe.external){
+    return <a key={i} className="tutor-link tutor-ext-link" href={safe.href} target="_blank" rel="noopener noreferrer">{inlineCode(link[1])}<ArrowUpRight size={12} aria-hidden="true"/></a>;
+   }
+   const href=linkOpts?.resolveHref?linkOpts.resolveHref(safe.href):safe.href;
+   return <a key={i} className="tutor-link" href={href} onClick={linkOpts?.onInternalNavigate}>{inlineCode(link[1])}</a>;
   }
  }
  return <Fragment key={i}>{renderTextWithBareUrls(p,`i${i}`)}</Fragment>;
@@ -261,31 +281,32 @@ function TutorCodeBlock({
  );
 }
 
-function ProseBlock({text,caret}:{text:string;caret?:boolean}){
+function ProseBlock({text,caret,linkOpts}:{text:string;caret?:boolean;linkOpts?:LinkOpts}){
  const chunks=text.split(/\n{2,}/),last=chunks.length-1;
  return <>{chunks.map((chunk,ci)=>{
   const tailCaret=caret&&ci===last?<span className="ai-caret"/>:null;
   const lines=chunk.split('\n');
   if(lines.length===1){
    const hm=lines[0].match(/^[ \t]{0,3}#{1,4}[ \t]+(.+)$/);
-   if(hm)return <h4 key={ci} className="tutor-md-h">{inline(hm[1])}{tailCaret}</h4>;
+   if(hm)return <h4 key={ci} className="tutor-md-h">{inline(hm[1],linkOpts)}{tailCaret}</h4>;
   }
   if(lines.every(l=>/^[ \t]*[-*+][ \t]+/.test(l))){
-   return <ul key={ci} className="tutor-md-list">{lines.map((l,li)=><li key={li}>{inline(l.replace(/^[ \t]*[-*+][ \t]+/,''))}{li===lines.length-1?tailCaret:null}</li>)}</ul>;
+   return <ul key={ci} className="tutor-md-list">{lines.map((l,li)=><li key={li}>{inline(l.replace(/^[ \t]*[-*+][ \t]+/,''),linkOpts)}{li===lines.length-1?tailCaret:null}</li>)}</ul>;
   }
   if(lines.every(l=>/^[ \t]*\d+[.)][ \t]+/.test(l))){
-   return <ol key={ci} className="tutor-md-list">{lines.map((l,li)=><li key={li}>{inline(l.replace(/^[ \t]*\d+[.)][ \t]+/,''))}{li===lines.length-1?tailCaret:null}</li>)}</ol>;
+   return <ol key={ci} className="tutor-md-list">{lines.map((l,li)=><li key={li}>{inline(l.replace(/^[ \t]*\d+[.)][ \t]+/,''),linkOpts)}{li===lines.length-1?tailCaret:null}</li>)}</ol>;
   }
-  return <p key={ci}>{inline(chunk)}{tailCaret}</p>;
+  return <p key={ci}>{inline(chunk,linkOpts)}{tailCaret}</p>;
  })}</>;
 }
 
-function Md({text,caret,onApplyPlayground}:{text:string;caret?:boolean;onApplyPlayground?:(code:string,runAfter?:boolean)=>void}){
+function Md({text,caret,onApplyPlayground,resolveHref,onInternalNavigate}:{text:string;caret?:boolean;onApplyPlayground?:(code:string,runAfter?:boolean)=>void;resolveHref?:(href:string)=>string;onInternalNavigate?:()=>void}){
  const blocks=parseMdBlocks(text);
+ const linkOpts=useMemo(()=>(resolveHref||onInternalNavigate)?{resolveHref,onInternalNavigate}:undefined,[resolveHref,onInternalNavigate]);
  if(!blocks.length)return caret?<p><span className="ai-caret"/></p>:null;
  return <>{blocks.map((b,i)=>b.kind==='code'
   ?<TutorCodeBlock key={i} lang={b.lang} code={b.code} caret={caret&&i===blocks.length-1} onApplyPlayground={onApplyPlayground}/>
-  :<ProseBlock key={i} text={b.text} caret={caret&&i===blocks.length-1}/>)}</>;
+  :<ProseBlock key={i} text={b.text} caret={caret&&i===blocks.length-1} linkOpts={linkOpts}/>)}</>;
 }
 
 // 交错思考/输出分段累积器：完整保留「思考1 -> 输出1 -> 思考2 -> 输出2」的真实时间顺序。
@@ -850,8 +871,12 @@ export default function AiDock({context,prompts,request,title,chatKey,site,hello
   try{window.getSelection()?.removeAllRanges()}catch{}
  };
  const name=title??L('AI 老师','AI tutor'),lang=locale==='en'?'en':'zh';
+ const resolveInternalHref=useCallback((href:string)=>{
+  const cur=noteBackHref||(typeof window!=='undefined'?window.location.pathname+window.location.search:'');
+  return withBackParam(href,cur);
+ },[noteBackHref]);
  const liveModelLabel=tutorModelBadge(liveModel,lang);
- const liveBubble=<div className="tutor-msg model live">{liveModelLabel&&<div className="tutor-msg-head"><span className="tutor-model-badge"><Bot size={12}/>{liveModelLabel}</span></div>}{liveSegs.length?liveSegs.map((seg,si)=>seg.kind==='think'?<ThinkBox key={si} text={seg.text} live={si===liveSegs.length-1} secs={seg.secs} L={L}/>:<Md key={si} text={seg.text} caret={si===liveSegs.length-1} onApplyPlayground={onApplyPlaygroundCode}/>):<p className="tutor-wait"><Loader2 size={15} className="ai-spin"/>{L('AI 老师正在思考…','Thinking…')}</p>}<div className="tutor-msg-actions"><button type="button" className="tutor-msg-btn stop" onClick={stopAnswering} title={L('停止当前回答','Stop generating')}><Square size={11} fill="currentColor"/><span>{L('停止','Stop')}</span></button></div></div>;
+ const liveBubble=<div className="tutor-msg model live">{liveModelLabel&&<div className="tutor-msg-head"><span className="tutor-model-badge"><Bot size={12}/>{liveModelLabel}</span></div>}{liveSegs.length?liveSegs.map((seg,si)=>seg.kind==='think'?<ThinkBox key={si} text={seg.text} live={si===liveSegs.length-1} secs={seg.secs} L={L}/>:<Md key={si} text={seg.text} caret={si===liveSegs.length-1} onApplyPlayground={onApplyPlaygroundCode} resolveHref={resolveInternalHref} onInternalNavigate={onBeforeNoteLeave}/>):<p className="tutor-wait"><Loader2 size={15} className="ai-spin"/>{L('AI 老师正在思考…','Thinking…')}</p>}<div className="tutor-msg-actions"><button type="button" className="tutor-msg-btn stop" onClick={stopAnswering} title={L('停止当前回答','Stop generating')}><Square size={11} fill="currentColor"/><span>{L('停止','Stop')}</span></button></div></div>;
  return <>
   {open&&<aside className={'ai-dock'+(full?' is-full':'')} aria-label={name}>
    <header><Bot size={18}/><strong>{name}</strong>{modelPicker}
@@ -891,7 +916,7 @@ export default function AiDock({context,prompts,request,title,chatKey,site,hello
     {shown.map((m,i)=>{const modelLabel=m.role==='model'?tutorModelBadge(m.model,lang):'';let prevQ='';if(m.role==='model'){for(let k=i-1;k>=0;k--){if(shown[k]?.role==='user'&&shown[k].text.trim()){prevQ=shown[k].text.trim();break}}}const noteTitle=(prevQ||chatTitle).slice(0,56);const noteQOnly=`### ${prevQ||chatTitle}`;const noteQAndA=[`### ${prevQ||chatTitle}`,`**${L('AI 老师解答','AI Tutor Answer')}**：\n\n${m.text}`].join('\n\n');return <Fragment key={i}>{busy&&i===answerAt&&liveBubble}<div className={'tutor-msg '+m.role+(busy&&answerAt>=0&&i>=answerAt?' queued':'')}>
      {modelLabel&&<div className="tutor-msg-head"><span className="tutor-model-badge"><Bot size={12}/>{modelLabel}</span></div>}
      {m.images?.length?<div className="tutor-imgs">{m.images.map((u,j)=><img key={j} src={u} alt={L('附图','Attached image')} onClick={e=>e.currentTarget.classList.toggle('big')}/>)}</div>:null}
-     {m.role==='model'?(m.segments?.length?m.segments.map((seg,si)=>seg.kind==='think'?<ThinkBox key={si} text={seg.text} secs={seg.secs} L={L}/>:<Md key={si} text={seg.text} onApplyPlayground={onApplyPlaygroundCode}/>):<>{m.think&&<ThinkBox text={m.think} secs={m.secs} L={L}/>}<Md text={m.text} onApplyPlayground={onApplyPlaygroundCode}/></>):m.text&&<p>{m.text}</p>}
+     {m.role==='model'?(m.segments?.length?m.segments.map((seg,si)=>seg.kind==='think'?<ThinkBox key={si} text={seg.text} secs={seg.secs} L={L}/>:<Md key={si} text={seg.text} onApplyPlayground={onApplyPlaygroundCode} resolveHref={resolveInternalHref} onInternalNavigate={onBeforeNoteLeave}/>):<>{m.think&&<ThinkBox text={m.think} secs={m.secs} L={L}/>}<Md text={m.text} onApplyPlayground={onApplyPlaygroundCode} resolveHref={resolveInternalHref} onInternalNavigate={onBeforeNoteLeave}/></>):m.text&&<p>{m.text}</p>}
      {m.role==='model'&&m.text&&<div className="tutor-msg-actions">
       <button type="button" className={'tutor-msg-btn'+(copiedAt===i?' copied':'')} onClick={()=>void copyMsg(i,m.text)} title={L('复制这段回答','Copy this response')}>{copiedAt===i?<><Check size={12}/><span>{L('已复制','Copied')}</span></>:<><Copy size={12}/><span>{L('复制','Copy')}</span></>}</button>
       {!viewing&&i>0&&shown[i-1]?.role==='user'&&<button type="button" className="tutor-msg-btn" disabled={busy} onClick={()=>retryAt(i)} title={L('用当前所选模型重新生成这段回答','Retry this response with the selected model')}><RotateCcw size={12}/><span>{L('重试','Retry')}</span></button>}
@@ -903,7 +928,7 @@ export default function AiDock({context,prompts,request,title,chatKey,site,hello
     {!busy&&!viewing&&interruptedCp&&(
      <div className="tutor-msg model">
       {interruptedCp.model&&<div className="tutor-msg-head"><span className="tutor-model-badge"><Bot size={12}/>{tutorModelBadge(interruptedCp.model,lang)}</span></div>}
-      {interruptedCp.partialSegs.length>0?interruptedCp.partialSegs.map((seg,si)=>seg.kind==='think'?<ThinkBox key={si} text={seg.text} secs={seg.secs} L={L}/>:<Md key={si} text={seg.text} onApplyPlayground={onApplyPlaygroundCode}/>):interruptedCp.partialText?<Md text={interruptedCp.partialText} onApplyPlayground={onApplyPlaygroundCode}/>:null}
+      {interruptedCp.partialSegs.length>0?interruptedCp.partialSegs.map((seg,si)=>seg.kind==='think'?<ThinkBox key={si} text={seg.text} secs={seg.secs} L={L}/>:<Md key={si} text={seg.text} onApplyPlayground={onApplyPlaygroundCode} resolveHref={resolveInternalHref} onInternalNavigate={onBeforeNoteLeave}/>):interruptedCp.partialText?<Md text={interruptedCp.partialText} onApplyPlayground={onApplyPlaygroundCode} resolveHref={resolveInternalHref} onInternalNavigate={onBeforeNoteLeave}/>:null}
       <div className="tutor-msg-actions">
        <button type="button" className="tutor-msg-btn" onClick={()=>void continueInterrupted()}><Play size={12}/><span>{L('继续生成','Continue')}</span></button>
        <button type="button" className="tutor-msg-btn" onClick={()=>{const snap=interruptedCp;setInterruptedCp(null);removeAiCheckpoint(makeCheckpointKey('tutor',sessionKey));if(snap.msgs.length>msgsRef.current.length)setMsgs(snap.msgs);setError('');stick.current=true;void pump()}}><RotateCcw size={12}/><span>{L('重试','Retry')}</span></button>

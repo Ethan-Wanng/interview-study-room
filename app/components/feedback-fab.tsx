@@ -13,9 +13,12 @@ function moduleOf(path:string){
  return 'general';
 }
 
-// 顶栏「反馈」独立按钮：任何页面都能一键反馈，自动带上所在模块和页面地址。
+export function buildFeedbackHref(pathAndSearch:string):string{
+ return `/feedback?type=bug&module=${moduleOf(pathAndSearch)}&page=${encodeURIComponent(pathAndSearch.slice(0,200))}`;
+}
+
 export default function FeedbackFab(){
  const {locale}=useI18n(),L=(zh:string,en:string)=>locale==='en'?en:zh;
- const open=()=>{const p=window.location.pathname+window.location.search;window.open(`/feedback?type=bug&module=${moduleOf(p)}&page=${encodeURIComponent(p.slice(0,200))}`,'_blank','noopener')};
- return <button type="button" className="header-pill" onClick={open} title={L('遇到问题或有建议？点这里反馈','Found a problem or have an idea? Send feedback')} aria-label={L('反馈','Feedback')}><MessageSquarePlus size={16}/><span>{L('反馈','Feedback')}</span></button>;
+ const open=()=>{const p=window.location.pathname+window.location.search;window.open(buildFeedbackHref(p),'_blank','noopener')};
+ return <button type="button" className="header-pill" onClick={open} title={L('反馈','Feedback')} aria-label={L('反馈','Feedback')}><MessageSquarePlus size={16}/><span>{L('反馈','Feedback')}</span></button>;
 }

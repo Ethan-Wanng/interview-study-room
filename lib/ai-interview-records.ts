@@ -55,6 +55,132 @@ function parseRow<T>(r: DbRow): AiInterviewRecordRow<T> | null {
  }
 }
 
+export type AiInterviewSummaryRow = {
+ id: string;
+ userId: string;
+ kind: AiInterviewKind;
+ title: string;
+ subtitle: string;
+ status: AiInterviewStatus;
+ interactionId: string;
+ payload: {
+  kind?: string;
+  pipeline?: string;
+  startedAt?: number;
+  durationMs?: number;
+  model?: string;
+  cacheKey?: string;
+  stage1CacheKey?: string;
+  stage?: number;
+  cached?: boolean;
+  stage1Cached?: boolean;
+  imported?: unknown;
+  usage?: unknown;
+  error?: string;
+  summaryOnly: true;
+  roleTitle?: string;
+ };
+ createdAt: number;
+ updatedAt: number;
+};
+
+type SummaryDbRow = {
+ id: string;
+ user_id: string;
+ kind: string;
+ title: string;
+ subtitle: string;
+ status: string;
+ interaction_id: string;
+ created_at: number;
+ updated_at: number;
+ p_kind: string | null;
+ p_pipeline: string | null;
+ p_started_at: number | null;
+ p_duration_ms: number | null;
+ p_model: string | null;
+ p_cache_key: string | null;
+ p_stage1_cache_key: string | null;
+ p_stage: number | null;
+ p_cached: number | null;
+ p_stage1_cached: number | null;
+ p_imported: string | null;
+ p_usage: string | null;
+ p_error: string | null;
+ p_role_title: string | null;
+};
+
+export async function listAiInterviewRecordSummaries(
+ userId: string,
+ kind: AiInterviewKind,
+): Promise<AiInterviewSummaryRow[]> {
+ try {
+  const res = await studyDb()
+   .prepare(
+    `SELECT
+       id, user_id, kind, title, subtitle, status, interaction_id, created_at, updated_at,
+       json_extract(payload, '$.kind') AS p_kind,
+       json_extract(payload, '$.pipeline') AS p_pipeline,
+       json_extract(payload, '$.startedAt') AS p_started_at,
+       json_extract(payload, '$.durationMs') AS p_duration_ms,
+       json_extract(payload, '$.model') AS p_model,
+       json_extract(payload, '$.cacheKey') AS p_cache_key,
+       json_extract(payload, '$.stage1CacheKey') AS p_stage1_cache_key,
+       json_extract(payload, '$.stage') AS p_stage,
+       json_extract(payload, '$.cached') AS p_cached,
+       json_extract(payload, '$.stage1Cached') AS p_stage1_cached,
+       json_extract(payload, '$.imported') AS p_imported,
+       json_extract(payload, '$.usage') AS p_usage,
+       json_extract(payload, '$.error') AS p_error,
+       json_extract(payload, '$.report.roleTitle') AS p_role_title
+     FROM ai_interview_records
+     WHERE user_id = ? AND kind = ?
+     ORDER BY updated_at DESC
+     LIMIT ?`,
+   )
+   .bind(userId, kind, MAX_RECORDS_PER_KIND)
+   .all<SummaryDbRow>();
+  const tryJson = (raw: string | null) => {
+   if (!raw) return undefined;
+   try {
+    return JSON.parse(raw) as unknown;
+   } catch {
+    return undefined;
+   }
+  };
+  return (res.results ?? []).map(r => ({
+   id: r.id,
+   userId: r.user_id,
+   kind: r.kind === 'architect' ? 'architect' : 'jd-research',
+   title: r.title,
+   subtitle: r.subtitle || '',
+   status: r.status === 'running' || r.status === 'error' ? r.status : 'completed',
+   interactionId: r.interaction_id || '',
+   payload: {
+    ...(r.p_kind ? { kind: String(r.p_kind) } : {}),
+    ...(r.p_pipeline ? { pipeline: String(r.p_pipeline) } : {}),
+    ...(r.p_started_at != null ? { startedAt: Number(r.p_started_at) } : {}),
+    ...(r.p_duration_ms != null ? { durationMs: Number(r.p_duration_ms) } : {}),
+    ...(r.p_model ? { model: String(r.p_model) } : {}),
+    ...(r.p_cache_key ? { cacheKey: String(r.p_cache_key) } : {}),
+    ...(r.p_stage1_cache_key ? { stage1CacheKey: String(r.p_stage1_cache_key) } : {}),
+    ...(r.p_stage != null ? { stage: Number(r.p_stage) } : {}),
+    ...(r.p_cached != null ? { cached: Boolean(r.p_cached) } : {}),
+    ...(r.p_stage1_cached != null ? { stage1Cached: Boolean(r.p_stage1_cached) } : {}),
+    ...(r.p_imported ? { imported: tryJson(r.p_imported) } : {}),
+    ...(r.p_usage ? { usage: tryJson(r.p_usage) } : {}),
+    ...(r.p_error ? { error: String(r.p_error) } : {}),
+    ...(r.p_role_title ? { roleTitle: String(r.p_role_title) } : {}),
+    summaryOnly: true as const,
+   },
+   createdAt: Number(r.created_at) || 0,
+   updatedAt: Number(r.updated_at) || 0,
+  }));
+ } catch {
+  return [];
+ }
+}
+
 export async function listAiInterviewRecords<T = Record<string, unknown>>(
  userId: string,
  kind: AiInterviewKind,

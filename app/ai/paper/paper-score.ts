@@ -33,7 +33,8 @@ export function toPaperGradeItem(q:AiQuiz,max:number,a?:PaperAnswer):GradeItem|n
  if(q.type==='fill'){const lists=q.blanks??[q.accepted],values=a?.blanks??[];
   return {id:q.id,kind:'fill',q:q.q,code:q.code,reference:lists.map((l,i)=>(lists.length>1?`第 ${i+1} 空：`:'')+l.join(' / ')).join('；'),points:fillPoints(q),scores:fillScores(q),max,answer:lists.map((_,i)=>(lists.length>1?`第 ${i+1} 空：`:'')+(values[i]?.trim()||'（未填）')).join('；')}}
  if(isWrittenQuiz(q)){const w=q as Extract<AiQuiz,{reference:string}>;
-  return {id:w.id,kind:w.type,q:gradeQuestionText(w.id,w.q),code:w.code,reference:w.reference,points:w.points,scores:w.scores,max,answer:a!.text!}}
+  const starters=w.type==='code'&&w.starters?Object.values(w.starters).filter((s):s is string=>typeof s==='string'&&s.trim().length>0):undefined;
+  return {id:w.id,kind:w.type,q:gradeQuestionText(w.id,w.q),code:w.code,reference:w.reference,points:w.points,scores:w.scores,...(starters?.length?{starters}:{}),max,answer:a!.text!}}
  return null}
 
 // 填空题：如果某个空已经严格命中标准答案，保证给满分 1 分；没填的空保证 0 分。

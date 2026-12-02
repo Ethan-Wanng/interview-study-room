@@ -78,8 +78,9 @@ export function resolveStarters(id:string,customStarters?:Partial<Record<Starter
 export function untouchedStarter(id:string,text:string,customStarters?:Partial<Record<StarterLang,string>>){const s=resolveStarters(id,customStarters);return !!s&&Object.values(s).some(v=>v&&v.trim()===text.trim())}
 
 // 代码题作答框：这道题有框架时，先选语言，作答框预填该语言的框架，学习者补全 TODO；没有框架的题就是普通代码输入框。支持一键带入操场调试并同步回答题框。
-export default function CodeAnswer({id,value,onChange,disabled,rows=10,placeholder,autoFocus,playground,customStarters}:{id:string;value:string;onChange:(v:string)=>void;disabled?:boolean;rows?:number;placeholder?:string;autoFocus?:boolean;playground?:CodeAnswerPlayground;customStarters?:Partial<Record<StarterLang,string>>}){
+export default function CodeAnswer({id,syncId,value,onChange,disabled,rows=10,placeholder,autoFocus,playground,customStarters}:{id:string;syncId?:string;value:string;onChange:(v:string)=>void;disabled?:boolean;rows?:number;placeholder?:string;autoFocus?:boolean;playground?:CodeAnswerPlayground;customStarters?:Partial<Record<StarterLang,string>>}){
  const {locale}=useI18n(),L=(zh:string,en:string)=>locale==='en'?en:zh;
+ const syncKey=syncId??id;
  const starters=resolveStarters(id,customStarters),picked=useCodeLang();
  const langs=starters?starterLangs.filter(l=>starters[l.id]):[];
  const cur:StarterLang|undefined=starters?(picked&&starters[picked]?picked:langs[0]?.id):undefined;
@@ -91,15 +92,15 @@ export default function CodeAnswer({id,value,onChange,disabled,rows=10,placehold
  useEffect(()=>{
   if(!allowPlayground||disabled)return;
   const apply=(raw:PlaygroundQuizSync|null)=>{
-   if(!raw||raw.questionId!==id||typeof raw.code!=='string')return;
+   if(!raw||raw.questionId!==syncKey||typeof raw.code!=='string')return;
    if(starters&&raw.lang!=='sql'&&starters[raw.lang])setCodeLang(raw.lang);
    onChange(raw.code);
-   clearQuizSync(id);
+   clearQuizSync(syncKey);
    setSynced(true);
    setTimeout(()=>setSynced(false),2600);
   };
   // 同标签返回答题页时，若 10 分钟内有操场同步过来的代码则自动填入
-  const pending=readQuizSync(id);
+  const pending=readQuizSync(syncKey);
   const initTimer=pending&&Date.now()-pending.updatedAt<10*60_000?setTimeout(()=>apply(pending),0):null;
   const onStorage=(e:StorageEvent)=>{
    if(e.key!==PG_QUIZ_SYNC_KEY||!e.newValue)return;
@@ -113,7 +114,7 @@ export default function CodeAnswer({id,value,onChange,disabled,rows=10,placehold
    window.removeEventListener('storage',onStorage);
    window.removeEventListener(PG_QUIZ_SYNC_EVENT,onCustom);
   };
- },[id,allowPlayground,disabled,starters,onChange]);
+ },[syncKey,allowPlayground,disabled,starters,onChange]);
  const pick=(l:StarterLang)=>{if(!starters||l===cur)return;
   // 已经补了内容时，换语言会覆盖掉，先确认。
   if(value.trim()&&!untouchedStarter(id,value,customStarters)&&!window.confirm(L('换语言会用新语言的框架替换你已经写的内容，确定吗？','Switching replaces what you wrote with the new language template. Continue?')))return;
@@ -131,6 +132,7 @@ export default function CodeAnswer({id,value,onChange,disabled,rows=10,placehold
    sourceLabel:playground?.sourceLabel,
    backHref:playground?.backHref,
    questionId:id,
+   syncKey,
    autoRun:false,
   });
  };

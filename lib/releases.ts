@@ -1,39 +1,41 @@
 // 网站版本与更新说明。每次上线前在最前面加一条，并把 APP_VERSION 改成它的 version：
 // 页面和接口都从这里读版本号，已打开的旧页面轮询时发现接口返回的版本和自己的不同，就提示“有新版本，请刷新页面”并列出改动；
 // 这些更新说明显示在顶栏的「版本更新」里（有没看过的更新时亮白点）；铃铛里只放发给个人的通知（黄色未读数）。
-export type Release={version:string;date:string;title:string;changes:string[]};
-export type BridgeRelease={version:string;date:string;title:string;changes:string[]};
-export type ReleaseDay={date:string;releases:Release[]};
-
-export function compareSemver(a?:string|null,b?:string|null):number{
- const pa=String(a||'').replace(/^v/i,'').split('.').map(n=>parseInt(n,10)||0);
- const pb=String(b||'').replace(/^v/i,'').split('.').map(n=>parseInt(n,10)||0);
- const len=Math.max(pa.length,pb.length,3);
- for(let i=0;i<len;i++){
-  const da=pa[i]??0,db=pb[i]??0;
-  if(da!==db)return da>db?1:-1;
- }
- return 0;
-}
-
-// 本地桥接（interview-study-bridge）最新推荐版本。每次发布 bridge 新版本时同步更新此处，已配置本地客户端的用户会自动收到站内广播与铃铛提醒。
-export const BRIDGE_RELEASE:BridgeRelease={
- version:'1.0.5',
- date:'2026-11-26',
- title:'本地桥接升级至 v1.0.5',
- changes:[
-  '新增同源云端中继（exhan.dpdns.org）、电脑端开屏自动唤醒与开机自启（零 PowerShell 依赖），以及单按钮 CLI 一键下载安装与登录（无需 npm）',
-  '提供 Windows / macOS / Linux 独立可执行程序安装包（无需预装 Node.js）',
- ],
-};
-
-export function groupReleasesByDay(releases:Release[]):ReleaseDay[]{
- const days:ReleaseDay[]=[],byDate=new Map<string,ReleaseDay>();
- for(const r of releases){const date=r.date.trim().replace(/\./g,'-');let d=byDate.get(date);if(!d){d={date,releases:[]};byDate.set(date,d);days.push(d)}d.releases.push(r)}
- return days;
-}
+import {
+ APP_VERSION as VERSION_CURRENT,
+ BRIDGE_RELEASE,
+ compareSemver,
+ groupReleasesByDay,
+ type BridgeRelease,
+ type Release,
+ type ReleaseDay,
+} from './version';
+export {BRIDGE_RELEASE,compareSemver,groupReleasesByDay,type BridgeRelease,type Release,type ReleaseDay};
+export const APP_VERSION=VERSION_CURRENT;
 
 export const RELEASES:Release[]=[
+ {version:'2026.12.01-1',date:'2026-12-01',title:'参考简历项目复用与 AI 客服演练更新',changes:[
+  '不同 JD 的参考简历可以复用同账号已有的项目描述。',
+  '站点自动答疑按问题难度选择模型，遇到中断可切换重试。',
+  '客服沙盒支持模拟订单和售后咨询，并明确标注模拟操作。',
+ ]},
+ {version:'2026.11.28-1',date:'2026-11-28',title:'代码题判分精准度全面修复与 AI 评分多级极速缓存上线',changes:[
+  '修复部分代码题（如 RRF 倒数排名融合）在练习（10 分制）或 14 分试卷槽中按旧分值（5 分制）截断导致全对仍显示 5/10 分并误判错题的问题；支持任意题库分值按原权重等比例对齐当前满分',
+  '修复多语言代码题 TODO 数量与得分点数不一致、预填框架注释被误判及 JD 专题/项目深挖复合题号丢失预设五语言模板与操场测试脚手架的问题',
+  '新增客户端 + 服务端 D1 双层 AI 评分与规范回答缓存：同一道题同一作答同一模型重复评分可毫秒级返回（零排队延迟、零额外消耗每日 AI 次数），150 分试卷修改单题重评仅重跑变更题目',
+ ]},
+ {version:'2026.11.27-4',date:'2026-11-27',title:'全站导航精简与术语纠偏、本地桥接 v1.0.6 稳定重连、API 安全加固与 JD 参考简历全维升级',changes:[
+  '全站顶栏导航精简为「学习｜训练｜面试｜笔记｜搜索」，整合反馈、版本记录与二级入口至账号面板；术语标注扩充至 494 组中英对等词条并修复行内代码、大小写与中文词界误贴（如「一堆」「日常事务」）',
+  '本地客户端桥接升级至 v1.0.6：修复 OpenAI Codex 连接检测与推理偶发失败（多路径发现、Windows 系统代理自动继承、各客户端独立沙箱目录、model/list 超时软降级、thread/start 僵尸连接自动重连及探测快返）',
+  'JD 深度调研与参考简历全面升级：「参考模板」与「真实简历改写」双槽独立留存一键切换、量化成果 [待填...] 占位符点击就地填写保存、单项目局部快速重写（8~12 秒）以及差距对齐跳转站内对应课程/排障沙盒',
+  '安全与架构减重：拆分轻量版本模块、/api/feedback 附图按需加载、/api/stories 防刷票、/api/playground/run 游客限流与编译缓存、/api/ai-interview-records 摘要列表及笔记/简历组件模块化拆分',
+ ]},
+ {version:'2026.11.27-3',date:'2026-11-27',title:'新增线上故障排障沙盒、薄弱考点画像清剿、真实简历诊断改写及安全与 Python WASM 升级',changes:[
+  '新增「线上故障排障沙盒」（/interview/debug-lab）：内置 6 道 TS / Python / MySQL / Go 真实生产故障题，支持浏览器沙盒实时运行自动化断言验证、渐进提示、根因剖析与跨设备进度云同步',
+  '新增「薄弱考点画像与错题清剿」（/practice/weakness）：自动聚合各学科错题本与 JD 专题错题，按学科、高频薄弱章节与题型可视化分布，支持一键靶向刷题并在答对后实时移出错题本',
+  'JD 深度调研「参考简历」升级为「简历诊断」：支持浏览器本地解析上传 PDF / DOCX / TXT / MD 真实简历，对照目标岗位输出匹配度、差距对齐清单、STAR 改写与待填真实指标提示（个人简历改写跳过共享缓存保护隐私）',
+  'Python 代码操场与行内运行升级为浏览器端 Pyodide WASM 沙盒优先执行（离线或缺失 C 扩展自动回退云端），并完成专属 API Key AES-256-GCM 加密存储、站点配额 Fail-Closed 与重定向 SSRF 逐跳校验加固',
+ ]},
  {version:'2026.11.27-2',date:'2026-11-27',title:'全站模型首轮同步修复、全场景 AI 断点续存与项目深挖教学优化',changes:[
   '修复首次进入或刚切换全局模型时，首次 AI 请求（含项目深挖自动生成、评分与笔记 AI）仍误用默认 DeepSeek 低思考档位的问题，所有端统一在发起请求瞬间实时解析所选模型与思考强度',
   '全站所有 AI 问答与生成形态（AI 老师对话、笔记 AI、AI 重出/补题、JD 深度调研与本地客户端分步调研、参考简历、项目深挖、AI 规范回答/评分、高阶架构评审）统一接入断点续存与中断恢复',
@@ -414,4 +416,4 @@ export const RELEASES:Release[]=[
  ]},
 ];
 
-export const APP_VERSION=RELEASES[0].version;
+

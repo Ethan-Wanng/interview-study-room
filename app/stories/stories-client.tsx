@@ -5,7 +5,6 @@ import {useEffect,useMemo,useState} from 'react';
 import {Edit3,Heart,MessageSquareHeart,PenLine,Quote,Search,Star,Trash2} from 'lucide-react';
 import {Dialog,DialogContent,DialogDescription,DialogHeader,DialogTitle} from '@/components/ui/dialog';
 import SiteHeader from '../components/site-header';
-import TitleTip from '../components/title-tip';
 import {useI18n} from '../components/i18n';
 import {markdownEditing} from '../ai/code-input';
 import type {StoryCategory,StoryItem} from '../api/stories/route';
@@ -297,12 +296,8 @@ export default function StoriesClient({username}:{username:string}){
     <section className="ai-card st-hero">
      <div className="st-hero-copy">
       <div className="ai-title">
-       <span className="eyebrow">SHARE YOUR STORY</span>
        <h1>
         {L('分享你的自习故事','Share Your Story')}
-        <TitleTip>
-         <p>{L('记录你在面试自习室的学习体会、通关时刻、面试经历与 Offer 喜讯。支持匿名、附加寄语金句与共鸣点赞。','Share your study milestones, interview recaps, and breakthroughs with the community.')}</p>
-        </TitleTip>
        </h1>
       </div>
       <div className="st-hero-actions">

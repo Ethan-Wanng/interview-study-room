@@ -1,7 +1,7 @@
 'use client';
 import {useEffect,useMemo,useRef,useState} from 'react';
 import {ArrowLeft,ArrowRight,Bot,Laptop,Minus,Play,Plus,X,ZoomIn} from 'lucide-react';
-import CardSideNav from '../components/card-side-nav';
+import CardSideNav,{shouldIgnoreCardSwipe} from '../components/card-side-nav';
 import {useI18n} from '../components/i18n';
 import KeywordText,{EnWords} from '../components/keyword-text';
 import CodeExplain from './code-explain';
@@ -20,10 +20,10 @@ const savedZoom=()=>{try{const z=Number(localStorage.getItem(ZOOM_KEY));return z
 const interactive='button,a,input,textarea,select,label,pre,summary,li[tabindex],[role=button]';
 
 // start：一进来先显示第几张（从 0 开始），从搜索结果、题目的“对应卡片”或 AI 老师给的链接进来时用。
-export default function LessonCards({lessons,quizCount,need,onStart,start=0,playground,savedProgress,onResume}:{lessons:AiLesson[];quizCount:number;need:number;onStart:()=>void;start?:number;playground?:PlaygroundContextMeta;savedProgress?:{answered:number;total:number};onResume?:()=>void}){const {locale}=useI18n(),L=(zh:string,en:string)=>locale==='en'?en:zh;
- const [index,setIndex]=useState(()=>Math.min(Math.max(0,start),lessons.length-1)),[dir,setDir]=useState<'next'|'prev'>('next'),touch=useRef<number|null>(null);
+export default function LessonCards({lessons,quizCount,need,onStart,start=0,playground,savedProgress,onResume,backHrefBase,onCardChange}:{lessons:AiLesson[];quizCount:number;need:number;onStart:()=>void;start?:number;playground?:PlaygroundContextMeta;savedProgress?:{answered:number;total:number};onResume?:()=>void;backHrefBase?:string;onCardChange?:(index:number)=>void}){const {locale}=useI18n(),L=(zh:string,en:string)=>locale==='en'?en:zh;
+ const [index,setIndex]=useState(()=>Math.min(Math.max(0,start),lessons.length-1)),[dir,setDir]=useState<'next'|'prev'>('next'),touch=useRef<{x:number;y:number}|null>(null);
  const last=lessons.length-1,lesson=lessons[index];
- const go=(i:number)=>{if(i<0||i>last||i===index)return;setDir(i>index?'next':'prev');setIndex(i)};
+ const go=(i:number)=>{if(i<0||i>last||i===index)return;setDir(i>index?'next':'prev');setIndex(i);onCardChange?.(i)};
  const deck=useRef<HTMLDivElement>(null),layer=useRef<HTMLDivElement>(null),[ask,setAsk]=useState<DockRequest>();
  // zoom 为 null 表示放大层关着，否则是当前倍数。
  const [zoom,setZoom]=useState<number|null>(null),open=zoom!==null;
@@ -36,9 +36,11 @@ export default function LessonCards({lessons,quizCount,need,onStart,start=0,play
  const body=lesson.body+(lesson.phrases?.length?'\n'+lesson.phrases.map(p=>`${p.who?p.who+'：':''}${p.en} —— ${p.zh}`).join('\n'):'');
  // task：项目实战里“自己动手写”的任务卡（有参考答案），AI 老师只给提示、不代写，参考答案只给 AI 判断用。
  const practice=!!lesson.practice,task=!!lesson.solution;
- const cardBackHref=playground?.subjectId&&playground?.levelId
-  ?`/learn/${playground.subjectId}?level=${encodeURIComponent(playground.levelId)}&card=${index+1}`
-  :playground?.backHref;
+ const cardBackHref=backHrefBase
+  ?`${backHrefBase}&card=${index+1}`
+  :(playground?.subjectId&&playground?.levelId
+   ?`/learn/${playground.subjectId}?level=${encodeURIComponent(playground.levelId)}&card=${index+1}`
+   :playground?.backHref);
  const cardSource=playground?.subjectName
   ?`${playground.subjectName}${playground.levelIndex!==undefined?` · ${L(`第 ${playground.levelIndex+1} 关`,`Level ${playground.levelIndex+1}`)}`:''}${playground.levelTitle?` · ${playground.levelTitle}`:''}`
   :playground?.levelTitle;
@@ -105,7 +107,7 @@ export default function LessonCards({lessons,quizCount,need,onStart,start=0,play
    <section key={'card-'+index} className={'ai-card ai-lesson lc-card '+dir} onClick={clickCard} title={L('点击放大阅读','Click to zoom in')}>{content}</section>
   </CardSideNav>
   {open&&<div ref={layer} className="lc-zoom" role="dialog" aria-modal="true" aria-label={lesson.title} tabIndex={-1} onClick={e=>{if(e.target===e.currentTarget)closeZoom()}}
-   onTouchStart={e=>{touch.current=e.touches.length===1&&!(e.target as HTMLElement).closest('pre,input')?e.touches[0].clientX:null}} onTouchEnd={e=>{if(touch.current===null)return;const dx=e.changedTouches[0].clientX-touch.current;touch.current=null;if(Math.abs(dx)>50)go(index+(dx<0?1:-1))}}>
+   onTouchStart={e=>{touch.current=e.touches.length===1&&!shouldIgnoreCardSwipe(e.target,e.currentTarget)?{x:e.touches[0].clientX,y:e.touches[0].clientY}:null}} onTouchEnd={e=>{const startTouch=touch.current;touch.current=null;if(!startTouch||!e.changedTouches.length)return;const dx=e.changedTouches[0].clientX-startTouch.x,dy=e.changedTouches[0].clientY-startTouch.y;if(Math.abs(dx)>=50&&Math.abs(dx)>=Math.abs(dy)*1.4)go(index+(dx<0?1:-1))}} onTouchCancel={()=>{touch.current=null}}>
    <div className="lc-zoom-bar">
     <span className="lc-zoom-count">{index+1} / {lessons.length}</span>
     <button
@@ -138,6 +140,6 @@ export default function LessonCards({lessons,quizCount,need,onStart,start=0,play
     ?<><button className="button primary" onClick={onResume}>{L(`继续答题 (${savedProgress.answered}/${savedProgress.total})`,`Resume (${savedProgress.answered}/${savedProgress.total})`)}<ArrowRight size={16}/></button><button className="button secondary" onClick={onStart}>{L('重新答题','Restart')}</button></>
     :<button className="button primary" onClick={onStart}>{L('开始答题','Start quiz')}<ArrowRight size={16}/></button>)}
   </div>
-  <AiDock context={context} prompts={prompts} request={ask}/>
+  <AiDock context={context} prompts={prompts} request={ask} noteBackHref={cardBackHref}/>
   <p className="lc-foot">{index===last?L(`学完了！共 ${quizCount} 题，答对 ${need} 题即可通关。`,`All done! Answer ${need} of ${quizCount} correctly to pass.`):savedProgress&&onResume?<button className="lc-skip" onClick={onResume}>{L(`继续答题 (${savedProgress.answered}/${savedProgress.total})`,`Resume (${savedProgress.answered}/${savedProgress.total})`)}</button>:<button className="lc-skip" onClick={onStart}>{L('已经会了？直接答题','Already know this? Start the quiz')}</button>}</p>
  </div>}

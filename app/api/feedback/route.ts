@@ -1,10 +1,14 @@
 import {studyDb} from '@/db/study';
-import {AuthError,assertSameOrigin,sessionUser,rateLimit} from '@/lib/site-auth';
+import {AuthError,assertSameOrigin,clientIpKey,sessionUser,rateLimit} from '@/lib/site-auth';
 import {currentAdmin} from '@/lib/admin-auth';
 import {notifyUser} from '@/lib/notify';
 
 export const dynamic='force-dynamic';
 const noCache={'Cache-Control':'no-store'};
+const FEEDBACK_MAX_IMAGES=4;
+const FEEDBACK_MAX_IMAGE_SIZE=225_000;
+const FEEDBACK_MAX_IMAGES_JSON=900_000;
+const IMAGE_URL=/^data:image\/(png|jpeg|webp|gif);base64,[A-Za-z0-9+/=]+$/;
 
 export type FeedbackItem={
  id:string;
@@ -15,6 +19,8 @@ export type FeedbackItem={
  questionId:string;
  title:string;
  content:string;
+ images:string[];
+ hasImages?:boolean;
  status:'open'|'in_progress'|'resolved';
  reply:string;
  createdAt:number;
@@ -31,6 +37,7 @@ const memoryFallback:FeedbackItem[]=[
   questionId:'',
   title:'欢迎来到反馈中心：发现题目不合理或体验问题请随时告诉我们',
   content:'如果在刷题、闯关、英语听力或面试背题时发现任何题目表述不自然、答案解析不够清楚、或者页面交互有遮挡/闪烁等问题，都可以在此直接提交。也可以在答题卡片右上角点「反馈本题」一键带入题号。',
+  images:[],
   status:'resolved',
   reply:'已支持：训练答题返回上一题、问 AI 自由拖拽与保留同题对话、英语听力解析展示完整英文原句、关灯模式丝滑切换。感谢大家共同打磨题库！',
   createdAt:1730000000000,
@@ -38,26 +45,58 @@ const memoryFallback:FeedbackItem[]=[
  },
 ];
 
+let tableReady:Promise<void>|null=null;
 async function ensureTable(){
  const db=studyDb();
- await db.prepare(`CREATE TABLE IF NOT EXISTS feedbacks (
-  id TEXT PRIMARY KEY,
-  user_id TEXT NOT NULL DEFAULT '',
-  author TEXT NOT NULL DEFAULT '匿名学友',
-  category TEXT NOT NULL DEFAULT 'question',
-  module TEXT NOT NULL DEFAULT 'general',
-  question_id TEXT NOT NULL DEFAULT '',
-  title TEXT NOT NULL,
-  content TEXT NOT NULL,
-  status TEXT NOT NULL DEFAULT 'open',
-  reply TEXT NOT NULL DEFAULT '',
-  created_at INTEGER NOT NULL,
-  updated_at INTEGER NOT NULL
- )`).run();
+ if(!tableReady){
+  tableReady=(async()=>{
+   await db.prepare(`CREATE TABLE IF NOT EXISTS feedbacks (
+    id TEXT PRIMARY KEY,
+    user_id TEXT NOT NULL DEFAULT '',
+    author TEXT NOT NULL DEFAULT '匿名学友',
+    category TEXT NOT NULL DEFAULT 'question',
+    module TEXT NOT NULL DEFAULT 'general',
+    question_id TEXT NOT NULL DEFAULT '',
+    title TEXT NOT NULL,
+    content TEXT NOT NULL,
+    images TEXT NOT NULL DEFAULT '[]',
+    status TEXT NOT NULL DEFAULT 'open',
+    reply TEXT NOT NULL DEFAULT '',
+    created_at INTEGER NOT NULL,
+    updated_at INTEGER NOT NULL
+   )`).run();
+   try{
+    const info=await db.prepare('PRAGMA table_info(feedbacks)').all<{name?:string}>();
+    const cols=info.results??[];
+    if(!cols.some(c=>c.name==='images')){
+     await db.prepare("ALTER TABLE feedbacks ADD COLUMN images TEXT NOT NULL DEFAULT '[]'").run();
+    }
+   }catch{}
+  })();
+ }
+ try{
+  await tableReady;
+ }catch(e){
+  tableReady=null;
+  throw e;
+ }
  return db;
 }
 
+function parseStoredImages(v:unknown):string[]{
+ let arr:unknown=v;
+ if(typeof v==='string'){
+  const trimmed=v.trim();
+  if(!trimmed)return [];
+  try{arr=JSON.parse(trimmed)}catch{return []}
+ }
+ if(!Array.isArray(arr))return [];
+ return arr.filter((u):u is string=>typeof u==='string'&&u.length<=FEEDBACK_MAX_IMAGE_SIZE&&IMAGE_URL.test(u)).slice(0,FEEDBACK_MAX_IMAGES);
+}
+
 function rowToItem(r:Record<string,unknown>):FeedbackItem{
+ const parsedImages=r.images!==undefined?parseStoredImages(r.images):[];
+ const hasImages=parsedImages.length>0||Boolean(Number(r.has_images??0));
  return {
   id:String(r.id??''),
   userId:String(r.user_id??''),
@@ -67,6 +106,8 @@ function rowToItem(r:Record<string,unknown>):FeedbackItem{
   questionId:String(r.question_id??''),
   title:String(r.title??''),
   content:String(r.content??''),
+  images:parsedImages,
+  hasImages,
   status:(['open','in_progress','resolved'].includes(String(r.status))?String(r.status):'open') as FeedbackItem['status'],
   reply:String(r.reply??''),
   createdAt:Number(r.created_at??Date.now()),
@@ -83,13 +124,26 @@ function cleanText(v:unknown,max:number,label?:string){
 
 export async function GET(req:Request){
  try{
+  const url=new URL(req.url);
+  const singleId=url.searchParams.get('id')?.trim()??'';
+  if(singleId){
+   const db=await ensureTable();
+   const row=await db.prepare('SELECT images FROM feedbacks WHERE id=?').bind(singleId).first<{images?:string}>();
+   if(!row){
+    const fallback=memoryFallback.find(x=>x.id===singleId);
+    return Response.json({images:fallback?.images??[]},{headers:noCache});
+   }
+   return Response.json({images:parseStoredImages(row.images)},{headers:noCache});
+  }
   const [user,admin]=await Promise.all([
    sessionUser(req.headers).catch(()=>null),
    currentAdmin(req.headers).catch(()=>null),
   ]);
   try{
    const db=await ensureTable();
-   const rows=await db.prepare('SELECT * FROM feedbacks ORDER BY created_at DESC LIMIT 100').all<Record<string,unknown>>();
+   const rows=await db.prepare(
+    "SELECT id,user_id,author,category,module,question_id,title,content,status,reply,created_at,updated_at,CASE WHEN images IS NOT NULL AND images <> '[]' AND length(images) > 4 THEN 1 ELSE 0 END AS has_images FROM feedbacks ORDER BY created_at DESC LIMIT 100",
+   ).all<Record<string,unknown>>();
    const list=(rows.results??[]).map(rowToItem);
    const items=list.length?list:memoryFallback;
    return Response.json({items,isAdmin:!!admin,userId:user?.id??''},{headers:noCache});
@@ -107,7 +161,7 @@ export async function POST(req:Request){
  try{
   assertSameOrigin(req);
   const raw=await req.text();
-  if(raw.length>50000)throw new AuthError('提交内容过长，请精简后再试。',400);
+  if(raw.length>1_000_000)throw new AuthError('提交内容过长，请精简后再试。',400);
   let body:Record<string,unknown>;
   try{body=JSON.parse(raw)}catch{throw new AuthError('请求格式无效。',400)}
   if(!body||typeof body!=='object')throw new AuthError('请求格式无效。',400);
@@ -121,7 +175,7 @@ export async function POST(req:Request){
 
   if(action==='create'){
    try{
-    await rateLimit('feedback:'+(user?.id||req.headers.get('cf-connecting-ip')||'anon'),20);
+    await rateLimit('feedback:'+(user?.id||clientIpKey(req.headers)),20);
    }catch(e){
     if(e instanceof AuthError)throw e;
    }
@@ -129,9 +183,23 @@ export async function POST(req:Request){
    const mod=cleanText(body.module||'general',40)||'general';
    const questionId=cleanText(body.questionId||'',120);
    const title=cleanText(body.title,120,'反馈标题');
-   const content=cleanText(body.content,2000,'反馈详情');
+   let images:string[]=[];
+   if(body.images!==undefined){
+    if(!Array.isArray(body.images)||body.images.length>FEEDBACK_MAX_IMAGES){
+     throw new AuthError(`最多附 ${FEEDBACK_MAX_IMAGES} 张图片。`,400);
+    }
+    if(!body.images.every(u=>typeof u==='string'&&u.length<=FEEDBACK_MAX_IMAGE_SIZE&&IMAGE_URL.test(u))){
+     throw new AuthError('图片格式不支持或单张体积过大。',400);
+    }
+    images=body.images as string[];
+   }
+   const imagesJson=JSON.stringify(images);
+   if(imagesJson.length>FEEDBACK_MAX_IMAGES_JSON){
+    throw new AuthError('图片体积过大，请减少数量或压缩后重试。',400);
+   }
+   const content=cleanText(body.content??'',2000,images.length?undefined:'反馈详情');
    if(title.length<2)throw new AuthError('反馈标题至少需要 2 个字。',400);
-   if(content.length<4)throw new AuthError('反馈详情至少需要 4 个字，方便我们定位问题。',400);
+   if(images.length===0&&content.length<4)throw new AuthError('反馈详情至少需要 4 个字，方便我们定位问题。',400);
 
    const item:FeedbackItem={
     id:'fb-'+crypto.randomUUID(),
@@ -142,6 +210,7 @@ export async function POST(req:Request){
     questionId,
     title,
     content,
+    images,
     status:'open',
     reply:'',
     createdAt:now,
@@ -150,8 +219,8 @@ export async function POST(req:Request){
 
    try{
     const db=await ensureTable();
-    await db.prepare('INSERT INTO feedbacks(id,user_id,author,category,module,question_id,title,content,status,reply,created_at,updated_at) VALUES(?,?,?,?,?,?,?,?,?,?,?,?)')
-     .bind(item.id,item.userId,item.author,item.category,item.module,item.questionId,item.title,item.content,item.status,item.reply,item.createdAt,item.updatedAt)
+    await db.prepare('INSERT INTO feedbacks(id,user_id,author,category,module,question_id,title,content,images,status,reply,created_at,updated_at) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?)')
+     .bind(item.id,item.userId,item.author,item.category,item.module,item.questionId,item.title,item.content,imagesJson,item.status,item.reply,item.createdAt,item.updatedAt)
      .run();
    }catch{
     memoryFallback.unshift(item);

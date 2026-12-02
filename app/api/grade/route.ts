@@ -19,7 +19,8 @@ function parseItem(v:unknown):GradeItem|null{if(!v||typeof v!=='object')return n
  if(!Array.isArray(o.points)||!o.points.length||o.points.length>12||!o.points.every(p=>str(p,400)))return null;
  const max=Number(o.max);if(!Number.isFinite(max)||max<1||max>30)return null;
  const scores=Array.isArray(o.scores)&&o.scores.length===o.points.length&&o.scores.every(s=>typeof s==='number'&&s>=0)?o.scores as number[]:undefined;
- return {id:o.id as string,kind:o.kind as GradeKind,q:o.q as string,code:o.code as string|undefined,reference:o.reference as string,points:o.points as string[],scores,max,answer:o.answer as string}}
+ const starters=Array.isArray(o.starters)&&o.starters.length<=8&&o.starters.every(s=>str(s,6000))?(o.starters as string[]).filter(s=>s.trim()):undefined;
+ return {id:o.id as string,kind:o.kind as GradeKind,q:o.q as string,code:o.code as string|undefined,reference:o.reference as string,points:o.points as string[],scores,...(starters?.length?{starters}:{}),max,answer:o.answer as string}}
 
 export async function GET(req:Request){const user=await sessionUser(req.headers);if(!user)return fail('auth','请重新登录网站。',401);
  if(!user.is_guest){
@@ -55,11 +56,15 @@ export async function POST(req:Request){try{assertSameOrigin(req);const user=awa
     send({t:'start'});
     try{
      if(mode==='standard'){
-      const {text,model}=await standardAnswerStream(items[0]!,text=>{wrote=true;send({t:'delta',text})},()=>{wrote=false;send({t:'reset'})},customCfg,gradeModel,text=>{wrote=true;send({t:'think',text})},ctl.signal,thinkingLevel);
-      send({t:'done',results:[],text,model,remaining});
+      const {text,model,cached}=await standardAnswerStream(items[0]!,text=>{wrote=true;send({t:'delta',text})},()=>{wrote=false;send({t:'reset'})},customCfg,gradeModel,text=>{wrote=true;send({t:'think',text})},ctl.signal,thinkingLevel,user.id);
+      let finalRem=remaining;
+      if(cached){await onRefund().catch(()=>{});if(remaining<999)finalRem=remaining+1}
+      send({t:'done',results:[],text,model,remaining:finalRem,cached});
      }else{
-      const {results,model}=await gradeStream(items as GradeItem[],text=>{wrote=true;send({t:'delta',text})},()=>{wrote=false;send({t:'reset'})},customCfg,gradeModel,text=>{wrote=true;send({t:'think',text})},ctl.signal,thinkingLevel);
-      send({t:'done',results,model,remaining});
+      const {results,model,cached}=await gradeStream(items as GradeItem[],text=>{wrote=true;send({t:'delta',text})},()=>{wrote=false;send({t:'reset'})},customCfg,gradeModel,text=>{wrote=true;send({t:'think',text})},ctl.signal,thinkingLevel,user.id);
+      let finalRem=remaining;
+      if(cached){await onRefund().catch(()=>{});if(remaining<999)finalRem=remaining+1}
+      send({t:'done',results,model,remaining:finalRem,cached});
      }
     }catch{
      if(ctl.signal.aborted){if(!wrote)await onRefund().catch(()=>{})}

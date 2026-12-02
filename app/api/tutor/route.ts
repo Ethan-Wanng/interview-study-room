@@ -86,6 +86,7 @@ export async function POST(req:Request){try{assertSameOrigin(req);const user=awa
    async start(c){
     const send=(e:TutorEvent)=>{if(closed)return;try{c.enqueue(enc.encode(JSON.stringify(e)+'\n'))}catch{abort()}};
     send({t:'start'});
+    const heartbeat=setInterval(()=>send({t:'ping'}),10_000);
     try{
      const links=await findLinks(input.context,input.messages);
      const model=await tutorStream(input.context,input.messages,text=>{wrote=true;send({t:'delta',text})},()=>{wrote=false;send({t:'reset'})},customCfg,site,text=>{wrote=true;send({t:'think',text})},links,m=>send({t:'model',model:m}),ctl.signal,input.thinkingLevel);
@@ -94,8 +95,9 @@ export async function POST(req:Request){try{assertSameOrigin(req);const user=awa
      if(ctl.signal.aborted){if(!wrote)await onRefund().catch(()=>{})}
      else{await onRefund().catch(()=>{});send({t:'error',message:errMsg(e)})}
     }finally{
+     clearInterval(heartbeat);
      req.signal?.removeEventListener('abort',abort);
-     if(!closed)try{c.close()}catch{}
+     try{c.close()}catch{}
     }
    },
    cancel(){abort()},
@@ -120,7 +122,7 @@ export async function POST(req:Request){try{assertSameOrigin(req);const user=awa
  if(siteQuota.limit===999){
   return streamTutor(999,()=>siteQuota.refund(),e=>e instanceof VisionError?e.message+'（这次没有扣次数）':'AI 老师暂时连不上，这次没有扣次数，请稍后再试。',undefined,siteModel);
  }
- const row=await db.prepare('INSERT INTO ai_tutor_quota(user_id,day,count) VALUES(?,?,1) ON CONFLICT(user_id,day) DO UPDATE SET count=count+1 WHERE count<? RETURNING count').bind(user.id,day,limit).first<{count:number}>();
+ const row=await db.prepare('INSERT INTO ai_tutor_quota(user_id,day,count) VALUES(?,?,1) ON CONFLICT(user_id,day) DO UPDATE SET count=count+1 WHERE count<? RETURNING count').bind(user.id,day,limit).first<{count:number}>().catch(async error=>{await siteQuota.refund();throw error});
  if(!row){
   await siteQuota.refund();
   return fail('quota',user.is_guest?`游客每天可以问 AI 老师 ${limit} 次，今天的次数已用完。登录后每天有 ${TUTOR_QUOTA.user} 次，还可接入本地客户端或绑定专属 API。`:`今天的 ${limit} 次站点默认 AI 老师已用完，明天再来，或在「AI 设置」接入本地客户端 / 配置专属 API Key。`,429,{remaining:0});

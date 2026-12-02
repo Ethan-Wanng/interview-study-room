@@ -50,17 +50,21 @@ function initChosen(q:AiQuiz,result:Result|null):number[]{
 
 // 一道题的作答区：客观题自动判分；简答 / 代码 / 综合题提交后由 AI 按得分点评分，额度用完或评分失败时对照得分点自评。
 export default function QuestionCard({item,label,result,last,onAnswer,onNext,onPrev,playground,draft,onDraftChange,noteBackHref,onBeforeNoteLeave,onRegenerate,regenerating}:{item:Item;label?:string;result:Result|null;last:boolean;onAnswer:(r:Result)=>void;onNext:()=>void;onPrev?:()=>void;playground?:PlaygroundContextMeta;draft?:string;onDraftChange?:(v:string)=>void;noteBackHref?:string;onBeforeNoteLeave?:()=>void;onRegenerate?:()=>void;regenerating?:boolean}){const {locale}=useI18n(),L=(zh:string,en:string)=>locale==='en'?en:zh;
- const q=item.quiz,type=q.type??'single',done=result!==null;
+ const q=item.quiz,type=q.type??'single',done=result!==null,starterId=q.id||item.id;
  const codeStarters=useMemo(()=>{
   if(q.type!=='code')return undefined;
-  const builtIn=startersFor(item.id);
+  const builtIn=startersFor(starterId);
   if(builtIn&&!q.starters)return builtIn;
+  if(q.starters){
+   const keys=Object.keys(q.starters).filter(k=>Boolean((q.starters as Record<string,string|undefined>)[k]?.trim()));
+   if(keys.length===1&&keys[0]==='sql'&&q.starters.sql)return {sql:q.starters.sql};
+  }
   return buildFiveLangStarters(q.starters,q.code,q.q);
- },[item.id,q]);
+ },[starterId,q]);
  const hideRedundantCodeBox=Boolean(
   q.type==='code'&&codeStarters&&q.code&&/(?:TODO|请补全|pass\b|unimplemented!|NotImplementedError)/i.test(q.code),
  );
- const [chosen,setChosen]=useState<number[]>(()=>initChosen(q,result)),[text,setText]=useState(()=>result&&(q.type==='fill'||isWritten(q))?result.given:(draft??'')),[revealed,setRevealed]=useState(()=>result!==null);
+ const [chosen,setChosen]=useState<number[]>(()=>initChosen(q,result)),[text,setText]=useState(()=>result&&(q.type==='fill'||isWritten(q))?result.given:(draft??'')),[fillBlanks,setFillBlanks]=useState<string[]>(()=>{if(q.type!=='fill'||!q.blanks?.length)return [];const vals=result?result.given.split('；'):[];return q.blanks.map((_,i)=>vals[i]??'')}),[revealed,setRevealed]=useState(()=>result!==null);
  const draftCb=useRef(onDraftChange);
  useEffect(()=>{draftCb.current=onDraftChange},[onDraftChange]);
  const prevTextRef=useRef(text);
@@ -68,9 +72,9 @@ export default function QuestionCard({item,label,result,last,onAnswer,onNext,onP
   if(prevTextRef.current===text)return;
   prevTextRef.current=text;
   if(done)return;
-  const clean=q.type==='code'&&untouchedStarter(item.id,text,codeStarters)?'':text;
+  const clean=q.type==='code'&&untouchedStarter(starterId,text,codeStarters)?'':text;
   draftCb.current?.(clean);
- },[text,done,item.id,q.type,codeStarters]);
+ },[text,done,starterId,q.type,codeStarters]);
  const [live,setLive]=useState<GradeResult|null>(null),[retryLive,setRetryLive]=useState<GradeResult|null>(null),[liveThink,setLiveThink]=useState<GradeThinkState|null>(null),[retryThink,setRetryThink]=useState<GradeThinkState|null>(null); // AI 正在流式写出的评分
  const [grading,setGrading]=useState(false),[interruptedGrade,setInterruptedGrade]=useState<{live:GradeResult|null;think:GradeThinkState|null}|null>(null),[graded,setGraded]=useState<{result:GradeResult;remaining?:number;model?:string;think?:string;thinkSecs?:number}|null>(null),[gradeError,setGradeError]=useState('');
  const [editing,setEditing]=useState(false),[refOpen,setRefOpen]=useState(false),[explainOpen,setExplainOpen]=useState(false);
@@ -106,7 +110,7 @@ export default function QuestionCard({item,label,result,last,onAnswer,onNext,onP
   setInterruptedGrade(null);
  };
  const stopRetry=()=>{retryAbortRef.current?.abort()};
- const submitWritten=async()=>{if(!isWritten(q)||!text.trim()||untouchedStarter(item.id,text,codeStarters)||gradeAbortRef.current)return;
+ const submitWritten=async()=>{if(!isWritten(q)||!text.trim()||untouchedStarter(starterId,text,codeStarters)||gradeAbortRef.current)return;
   const ctl=new AbortController();gradeAbortRef.current=ctl;
   const cpKey=makeCheckpointKey('grade',item.id);
   gradeCpRef.current?.dispose();
@@ -132,20 +136,20 @@ export default function QuestionCard({item,label,result,last,onAnswer,onNext,onP
  // 简答 / 代码题没答好之后，可以遮住参考答案再写一遍巩固，写完同样交给 AI 评分（不改变本题记分，题目仍留在错题本）。
  const [practising,setPractising]=useState(false),[retry,setRetry]=useState(''),[hideRef,setHideRef]=useState(true),[checked,setChecked]=useState(false);
  const [retryGrading,setRetryGrading]=useState(false),[retryGraded,setRetryGraded]=useState<GradeResult|null>(null),[retryGradedThink,setRetryGradedThink]=useState<{think?:string;secs?:number}|null>(null),[retryModel,setRetryModel]=useState(''),[retryError,setRetryError]=useState('');
- const gradeRetry=async()=>{if(!isWritten(q)||!retry.trim()||untouchedStarter(item.id,retry,codeStarters)||retryAbortRef.current)return;
+ const gradeRetry=async()=>{if(!isWritten(q)||!retry.trim()||untouchedStarter(starterId,retry,codeStarters)||retryAbortRef.current)return;
   const ctl=new AbortController();retryAbortRef.current=ctl;
   setRetryGrading(true);setRetryLive(null);setRetryThink(null);setRetryError('');const r=await requestGrade([toGradeItem(q,retry)],p=>setRetryLive(p[0]),undefined,setRetryThink,ctl.signal);if(retryAbortRef.current===ctl)retryAbortRef.current=null;setRetryGrading(false);setRetryLive(null);setRetryThink(null);
   if(ctl.signal.aborted||(!r.ok&&r.aborted)){void gradeQuota().then(setLeft);return}
   if(r.ok){setChecked(true);setRetryGraded(r.results[0]);setRetryGradedThink({think:r.think,secs:r.thinkSecs});setRetryModel(r.model??'');if(typeof r.remaining==='number')setLeft(r.remaining)}else{setRetryError(r.message);if(r.quota)setLeft(0)}};
  const mainStd=useStandardAnswer({
   keyId:`main:${item.id}`,
-  item:isWritten(q)?toStandardItem(q,untouchedStarter(item.id,text,codeStarters)?'':text):undefined,
+  item:isWritten(q)?toStandardItem(q,untouchedStarter(starterId,text,codeStarters)?'':text):undefined,
   onRemaining:setLeft,
   onQuotaOut:()=>setLeft(0),
  });
  const retryStd=useStandardAnswer({
   keyId:`retry:${item.id}`,
-  item:isWritten(q)?toStandardItem(q,untouchedStarter(item.id,retry,codeStarters)?'':retry):undefined,
+  item:isWritten(q)?toStandardItem(q,untouchedStarter(starterId,retry,codeStarters)?'':retry):undefined,
   onRemaining:setLeft,
   onQuotaOut:()=>setLeft(0),
  });
@@ -166,17 +170,24 @@ export default function QuestionCard({item,label,result,last,onAnswer,onNext,onP
  let input;
  if(q.type==='multi')input=<>{!done&&<p className="ai-choice-hint multi">{L('多选题','Multiple choice')}</p>}<div className="ai-options">{item.order.map((o,i)=>option(o,i,q.options[o],()=>setChosen(chosen.includes(o)?chosen.filter(x=>x!==o):[...chosen,o])))}</div>{!done&&<button className="button primary ai-next" disabled={!chosen.length} onClick={()=>{const ok=chosen.length===q.answers.length&&chosen.every(c=>q.answers.includes(c));onAnswer({correct:ok,given:chosen.map(c=>q.options[c]).join('；')})}}>{L('提交答案','Submit')}</button>}</>;
  else if(q.type==='judge')input=<div className="ai-options ai-judge">{[true,false].map(v=>{const o=v?1:0,state=!done?'':v===q.answer?'right':chosen.includes(o)?'wrong':'';return <button key={String(v)} className={'ai-option '+state} disabled={done} onClick={()=>{setChosen([o]);onAnswer({correct:v===q.answer,given:v?L('正确','True'):L('错误','False')})}}><b>{v?'✓':'✗'}</b><span>{v?L('正确','True'):L('错误','False')}</span>{state==='right'&&<Check size={18}/>}{state==='wrong'&&<X size={18}/>}</button>})}</div>;
- else if(q.type==='fill')input=<form className="ai-fill" onSubmit={e=>{e.preventDefault();if(!done&&text.trim())onAnswer({correct:fillMatches(q.accepted,text),given:text.trim()})}}><input value={text} disabled={done} maxLength={200} placeholder={L('输入你的答案','Type your answer')} onChange={e=>setText(e.target.value)}/>{!done&&<button className="button primary" disabled={!text.trim()}>{L('提交','Submit')}</button>}</form>;
+ else if(q.type==='fill'){
+  const blanks=q.blanks;
+  if(blanks&&blanks.length>1){
+   input=<form className="ai-fill" onSubmit={e=>{e.preventDefault();if(!done&&fillBlanks.some(b=>b.trim())){const cleaned=fillBlanks.map(b=>b.trim());onAnswer({correct:blanks.every((acc,i)=>fillMatches(acc,cleaned[i]??'')),given:cleaned.join('；')})}}}>{blanks.map((_,i)=><input key={i} value={fillBlanks[i]??''} disabled={done} maxLength={200} aria-label={L(`第 ${i+1} 空`,`Blank ${i+1}`)} placeholder={L(`第 ${i+1} 空`,`Blank ${i+1}`)} onChange={e=>{const v=e.target.value;setFillBlanks(prev=>blanks.map((_,k)=>k===i?v:(prev[k]??'')))}}/>)}{!done&&<button className="button primary" disabled={fillBlanks.every(b=>!b.trim())}>{L('提交','Submit')}</button>}</form>;
+  }else{
+   input=<form className="ai-fill" onSubmit={e=>{e.preventDefault();if(!done&&text.trim())onAnswer({correct:fillMatches(q.accepted,text),given:text.trim()})}}><input value={text} disabled={done} maxLength={200} placeholder={L('输入你的答案','Type your answer')} onChange={e=>setText(e.target.value)}/>{!done&&<button className="button primary" disabled={!text.trim()}>{L('提交','Submit')}</button>}</form>;
+  }
+ }
  else if(isWritten(q)){const locked=grading||((revealed||done||!!graded)&&!editing),afterScore=(done||!!graded)&&!referenceHidden;
-  input=<div className="ai-written">{(grading||(interruptedGrade&&!editing)||(graded&&!editing))?<AnnotatedAnswerBox answer={text} result={grading?live:interruptedGrade?interruptedGrade.live:graded?.result} waiting={grading&&!live} live={grading} remaining={graded?.remaining} model={graded?.model} think={grading?liveThink?.text:interruptedGrade?interruptedGrade.think?.text:graded?.think} thinkSecs={grading?liveThink?.secs:interruptedGrade?interruptedGrade.think?.secs:graded?.thinkSecs} thinking={grading&&liveThink?.live} code={q.type!=='short'} fold={referenceHidden} onEdit={!grading&&!referenceHidden?()=>{setInterruptedGrade(null);setEditing(true)}:undefined} onStop={grading?stopGrade:undefined}/>:q.type==='code'?<CodeAnswer id={item.id} value={text} disabled={locked} rows={9} playground={quizPgMeta} customStarters={codeStarters} placeholder={L('写代码','Write code')} onChange={setText}/>:<textarea className={q.type!=='short'?'code':''} ref={q.type==='short'?markdownEditing:codeEditing} rows={5} value={text} disabled={locked} spellCheck placeholder={(L('用自己的话写下答案，提交后 AI 直接在答题区批注哪里有错并说明原因','Write your answer; AI will annotate errors and reasons directly in your answer box'))} onChange={e=>setText(e.target.value)}/>}
-  {!revealed&&!done&&!graded&&<div className="ai-written-actions">{q.type!=='code'&&<VoiceButton className="written-voice" disabled={grading} onText={t=>setText(v=>v.trim()?v.replace(/\s+$/,'')+'\n'+t:t)}/>}<GradeModelPicker disabled={grading}/><button className="button primary" disabled={grading||!text.trim()||untouchedStarter(item.id,text,codeStarters)} onClick={()=>void submitWritten()}><Sparkles size={15}/>{grading?L('评分中…','Grading…'):interruptedGrade?L('继续评分','Continue Grading'):gradeError?L('重试评分','Retry'):L('AI 评分','AI Grade')}</button>{!grading&&interruptedGrade&&<button type="button" className="button secondary" onClick={()=>{removeAiCheckpoint(makeCheckpointKey('grade',item.id));setInterruptedGrade(null);setGradeError('')}}><X size={14}/>{L('清除','Clear')}</button>}
+  input=<div className="ai-written">{(grading||(interruptedGrade&&!editing)||(graded&&!editing))?<AnnotatedAnswerBox answer={text} result={grading?live:interruptedGrade?interruptedGrade.live:graded?.result} waiting={grading&&!live} live={grading} remaining={graded?.remaining} model={graded?.model} think={grading?liveThink?.text:interruptedGrade?interruptedGrade.think?.text:graded?.think} thinkSecs={grading?liveThink?.secs:interruptedGrade?interruptedGrade.think?.secs:graded?.thinkSecs} thinking={grading&&liveThink?.live} code={q.type!=='short'} fold={referenceHidden} onEdit={!grading&&!referenceHidden?()=>{setInterruptedGrade(null);setEditing(true)}:undefined} onStop={grading?stopGrade:undefined}/>:q.type==='code'?<CodeAnswer id={starterId} syncId={item.id} value={text} disabled={locked} rows={9} playground={quizPgMeta} customStarters={codeStarters} placeholder={L('写代码','Write code')} onChange={setText}/>:<textarea className={q.type!=='short'?'code':''} ref={q.type==='short'?markdownEditing:codeEditing} rows={5} value={text} disabled={locked} spellCheck placeholder={L('输入答案…','Write your answer…')} onChange={e=>setText(e.target.value)}/>}
+  {!revealed&&!done&&!graded&&<div className="ai-written-actions">{q.type!=='code'&&<VoiceButton className="written-voice" disabled={grading} onText={t=>setText(v=>v.trim()?v.replace(/\s+$/,'')+'\n'+t:t)}/>}<GradeModelPicker disabled={grading}/><button className="button primary" disabled={grading||!text.trim()||untouchedStarter(starterId,text,codeStarters)} onClick={()=>void submitWritten()}><Sparkles size={15}/>{grading?L('评分中…','Grading…'):interruptedGrade?L('继续评分','Continue Grading'):gradeError?L('重试评分','Retry'):L('AI 评分','AI Grade')}</button>{!grading&&interruptedGrade&&<button type="button" className="button secondary" onClick={()=>{removeAiCheckpoint(makeCheckpointKey('grade',item.id));setInterruptedGrade(null);setGradeError('')}}><X size={14}/>{L('清除','Clear')}</button>}
    {grading&&<button type="button" className="button ai-grade-stop" onClick={stopGrade}><Square size={14} fill="currentColor"/>{L('停止','Stop')}</button>}
    <button className="button secondary" disabled={grading} onClick={()=>setRevealed(true)}><Eye size={15}/>{L('参考答案','Reference')}</button></div>}
-  {afterScore&&<div className="ai-written-actions">{q.type!=='code'&&!locked&&<VoiceButton className="written-voice" disabled={grading||mainStd.loading} onText={t=>setText(v=>v.trim()?v.replace(/\s+$/,'')+'\n'+t:t)}/>}<GradeModelPicker disabled={grading||mainStd.loading}/><button className="button primary" disabled={grading||mainStd.loading||!text.trim()||untouchedStarter(item.id,text,codeStarters)} onClick={()=>void submitWritten()}><Sparkles size={15}/>{grading?L('评分中…','Grading…'):graded?L('AI 重评','Re-grade'):L('AI 评分','AI Grade')}</button>
+  {afterScore&&<div className="ai-written-actions">{q.type!=='code'&&!locked&&<VoiceButton className="written-voice" disabled={grading||mainStd.loading} onText={t=>setText(v=>v.trim()?v.replace(/\s+$/,'')+'\n'+t:t)}/>}<GradeModelPicker disabled={grading||mainStd.loading}/><button className="button primary" disabled={grading||mainStd.loading||!text.trim()||untouchedStarter(starterId,text,codeStarters)} onClick={()=>void submitWritten()}><Sparkles size={15}/>{grading?L('评分中…','Grading…'):graded?L('AI 重评','Re-grade'):L('AI 评分','AI Grade')}</button>
    {grading&&<button type="button" className="button ai-grade-stop" onClick={stopGrade}><Square size={14} fill="currentColor"/>{L('停止','Stop')}</button>}
    {!grading&&<button type="button" className="button secondary" onClick={()=>setEditing(v=>!v)}><PenLine size={14}/>{editing?(graded?L('看批注','Annotations'):L('完成','Done')):(graded||text.trim()?L('修改','Edit'):L('作答','Write'))}</button>}
    <StandardAnswerButton std={mainStd} disabled={grading}/></div>}
-  {gradeError&&<div className="ai-grade-error ai-grade-retry"><span>{gradeError}</span>{!grading&&!done&&!graded&&text.trim()&&!untouchedStarter(item.id,text,codeStarters)&&<div className="ai-grade-retry-actions">{revealed&&<GradeModelPicker disabled={grading}/>}<button type="button" className="button secondary" onClick={()=>{setRevealed(false);void submitWritten()}}><RotateCcw size={14}/>{L('重试 AI 评分','Retry AI grading')}</button></div>}</div>}
+  {gradeError&&<div className="ai-grade-error ai-grade-retry"><span>{gradeError}</span>{!grading&&!done&&!graded&&text.trim()&&!untouchedStarter(starterId,text,codeStarters)&&<div className="ai-grade-retry-actions">{revealed&&<GradeModelPicker disabled={grading}/>}<button type="button" className="button secondary" onClick={()=>{setRevealed(false);void submitWritten()}}><RotateCcw size={14}/>{L('重试 AI 评分','Retry AI grading')}</button></div>}</div>}
   {afterScore&&mainStd.error&&<p className="ai-grade-error">{mainStd.error}</p>}
   {afterScore&&<StandardAnswerBox std={mainStd}/>}
   {revealed&&referenceHidden&&<p className="ai-ref-hidden">{L('参考答案已遮住，写完后再对照。','The reference is hidden until you finish.')}</p>}
@@ -232,14 +243,14 @@ export default function QuestionCard({item,label,result,last,onAnswer,onNext,onP
   {done&&self&&!result.correct&&<div className="ai-retry">{!practising?<button className="button secondary" onClick={()=>setPractising(true)}><RotateCcw size={16}/>{L('再写一遍巩固','Write it again')}</button>:<>
    <strong>{L('再写一遍巩固','Write it again')}</strong>
    <label className="ai-hide-ref"><input type="checkbox" checked={hideRef} disabled={checked} onChange={e=>setHideRef(e.target.checked)}/>{L('写的时候遮住参考答案','Hide the reference while writing')}</label>
-   {(retryGrading||retryGraded)?<AnnotatedAnswerBox answer={retry} result={retryGrading?retryLive:retryGraded} waiting={retryGrading&&!retryLive} live={retryGrading} remaining={left??undefined} model={retryModel} think={retryGrading?retryThink?.text:retryGradedThink?.think} thinkSecs={retryGrading?retryThink?.secs:retryGradedThink?.secs} thinking={retryGrading&&retryThink?.live} code={q.type!=='short'} onStop={retryGrading?stopRetry:undefined} onEdit={()=>{setChecked(false);setRetryGraded(null);setRetryGradedThink(null);setRetryModel('');setRetryError('')}}/>:q.type==='code'?<CodeAnswer id={item.id} value={retry} disabled={checked} rows={9} autoFocus playground={quizPgMeta} customStarters={codeStarters} placeholder={L('默写','Write from memory')} onChange={setRetry}/>:<textarea className={q.type!=='short'?'code':''} ref={q.type==='short'?markdownEditing:codeEditing} rows={5} autoFocus value={retry} disabled={checked} spellCheck placeholder={L('默写','Write from memory')} onChange={e=>setRetry(e.target.value)}/>}
-   {!checked?<div className="ai-written-actions">{q.type!=='code'&&<VoiceButton className="written-voice" disabled={retryGrading} onText={t=>setRetry(v=>v.trim()?v.replace(/\s+$/,'')+'\n'+t:t)}/>}<GradeModelPicker disabled={retryGrading}/><button className="button primary" disabled={retryGrading||!retry.trim()||untouchedStarter(item.id,retry,codeStarters)} onClick={()=>void gradeRetry()}><Sparkles size={15}/>{retryGrading?L('评分中…','Grading…'):retryError?L('重试评分','Retry'):L('AI 评分','AI Grade')}</button>
+   {(retryGrading||retryGraded)?<AnnotatedAnswerBox answer={retry} result={retryGrading?retryLive:retryGraded} waiting={retryGrading&&!retryLive} live={retryGrading} remaining={left??undefined} model={retryModel} think={retryGrading?retryThink?.text:retryGradedThink?.think} thinkSecs={retryGrading?retryThink?.secs:retryGradedThink?.secs} thinking={retryGrading&&retryThink?.live} code={q.type!=='short'} onStop={retryGrading?stopRetry:undefined} onEdit={()=>{setChecked(false);setRetryGraded(null);setRetryGradedThink(null);setRetryModel('');setRetryError('')}}/>:q.type==='code'?<CodeAnswer id={starterId} syncId={'retry:'+item.id} value={retry} disabled={checked} rows={9} autoFocus playground={quizPgMeta} customStarters={codeStarters} placeholder={L('默写','Write from memory')} onChange={setRetry}/>:<textarea className={q.type!=='short'?'code':''} ref={q.type==='short'?markdownEditing:codeEditing} rows={5} autoFocus value={retry} disabled={checked} spellCheck placeholder={L('默写','Write from memory')} onChange={e=>setRetry(e.target.value)}/>}
+   {!checked?<div className="ai-written-actions">{q.type!=='code'&&<VoiceButton className="written-voice" disabled={retryGrading} onText={t=>setRetry(v=>v.trim()?v.replace(/\s+$/,'')+'\n'+t:t)}/>}<GradeModelPicker disabled={retryGrading}/><button className="button primary" disabled={retryGrading||!retry.trim()||untouchedStarter(starterId,retry,codeStarters)} onClick={()=>void gradeRetry()}><Sparkles size={15}/>{retryGrading?L('评分中…','Grading…'):retryError?L('重试评分','Retry'):L('AI 评分','AI Grade')}</button>
     {retryGrading&&<button type="button" className="button ai-grade-stop" onClick={stopRetry}><Square size={14} fill="currentColor"/>{L('停止','Stop')}</button>}
-    <button className="button secondary" disabled={retryGrading||!retry.trim()||untouchedStarter(item.id,retry,codeStarters)} onClick={()=>setChecked(true)}><Eye size={15}/>{L('参考答案','Reference')}</button>
+    <button className="button secondary" disabled={retryGrading||!retry.trim()||untouchedStarter(starterId,retry,codeStarters)} onClick={()=>setChecked(true)}><Eye size={15}/>{L('参考答案','Reference')}</button>
     </div>:<div className="ai-retry-check">
     <p>{retryGraded?L('看看这次还差哪个得分点。这道题已经在错题本里，之后复习时还会再遇到。','See which key points are still missing. This question stays in your mistake book for later review.'):L('对照上面的参考答案和评分要点，逐条看看这次是否都写到了。这道题已经在错题本里，之后复习时还会再遇到。','Compare with the reference and key points above. This question stays in your mistake book for later review.')}</p>
-    <div className="ai-std-bar"><GradeModelPicker disabled={retryGrading||retryStd.loading}/>{retry.trim()&&!untouchedStarter(item.id,retry,codeStarters)&&<button type="button" className="button primary" disabled={retryGrading||retryStd.loading} onClick={()=>{setChecked(false);void gradeRetry()}}><Sparkles size={15}/>{retryGraded?L('AI 重评','Re-grade'):L('AI 评分','AI Grade')}</button>}<StandardAnswerButton std={retryStd} disabled={retryGrading}/><button className="button secondary" onClick={()=>{setRetry('');setChecked(false);setRetryGraded(null);setRetryGradedThink(null);setRetryModel('');setRetryError('');retryStd.clear()}}><RotateCcw size={15}/>{L('重练','Again')}</button></div></div>}
-   {retryError&&<div className="ai-grade-error ai-grade-retry"><span>{retryError}</span>{!retryGrading&&!retryGraded&&retry.trim()&&!untouchedStarter(item.id,retry,codeStarters)&&<div className="ai-grade-retry-actions">{checked&&<GradeModelPicker disabled={retryGrading}/>}<button type="button" className="button secondary" onClick={()=>{setChecked(false);void gradeRetry()}}><RotateCcw size={14}/>{L('重试 AI 评分','Retry AI grading')}</button></div>}</div>}
+    <div className="ai-std-bar"><GradeModelPicker disabled={retryGrading||retryStd.loading}/>{retry.trim()&&!untouchedStarter(starterId,retry,codeStarters)&&<button type="button" className="button primary" disabled={retryGrading||retryStd.loading} onClick={()=>{setChecked(false);void gradeRetry()}}><Sparkles size={15}/>{retryGraded?L('AI 重评','Re-grade'):L('AI 评分','AI Grade')}</button>}<StandardAnswerButton std={retryStd} disabled={retryGrading}/><button className="button secondary" onClick={()=>{setRetry('');setChecked(false);setRetryGraded(null);setRetryGradedThink(null);setRetryModel('');setRetryError('');retryStd.clear()}}><RotateCcw size={15}/>{L('重练','Again')}</button></div></div>}
+   {retryError&&<div className="ai-grade-error ai-grade-retry"><span>{retryError}</span>{!retryGrading&&!retryGraded&&retry.trim()&&!untouchedStarter(starterId,retry,codeStarters)&&<div className="ai-grade-retry-actions">{checked&&<GradeModelPicker disabled={retryGrading}/>}<button type="button" className="button secondary" onClick={()=>{setChecked(false);void gradeRetry()}}><RotateCcw size={14}/>{L('重试 AI 评分','Retry AI grading')}</button></div>}</div>}
    {checked&&retryStd.error&&<p className="ai-grade-error">{retryStd.error}</p>}
    {checked&&<StandardAnswerBox std={retryStd}/>}</>}</div>}
   {done&&<button type="button" className="button secondary ai-ask-btn" onClick={()=>setAsk({text:L('我还是不太懂，为什么是这个答案？我哪里想错了？','I still do not get it — why this answer, and where did I go wrong?'),n:Date.now()})}><Bot size={16}/>{L('还是不懂？问 AI 老师','Still unsure? Ask the AI tutor')}</button>}

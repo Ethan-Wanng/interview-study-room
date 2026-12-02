@@ -1,3 +1,4 @@
+import {loadTemplateProjects, projectReferencePrompt} from '@/lib/jd-project-library';
 import { AuthError, assertSameOrigin, rateLimit, sessionUser } from '@/lib/site-auth';
 import { getAiInterviewRecord, saveAiInterviewRecord } from '@/lib/ai-interview-records';
 import { readPromptCache, sha256Hex, writePromptCache } from '@/lib/prompt-cache';
@@ -5,13 +6,24 @@ import { combineTokenUsage, prepareDeepModelExecution } from '@/lib/deep-model-r
 import { runSelectedDeepModelStream } from '@/lib/gemini';
 import {
  buildJdResumeInput,
+ buildJdResumeRewriteInput,
+ buildJdSingleProjectRewriteInput,
  createThinkJsonStreamSplitter,
  extractThoughtsAndJson,
+ getJdResumeRewriteSystemPrompt,
  getJdResumeSystemPrompt,
+ getJdSingleProjectRewriteSystemPrompt,
  normalizeJdSourceForCache,
  parseJdReferenceResume,
+ parseJdSingleResumeProject,
 } from '@/lib/jd-research-server';
-import type { AiTokenUsage, JdInputKind, JdReferenceResume, JdResearchReport } from '@/lib/jd-research-types';
+import {
+ applyDualResumeSlot,
+ type AiTokenUsage,
+ type JdInputKind,
+ type JdReferenceResume,
+ type JdResearchReport,
+} from '@/lib/jd-research-types';
 
 export const dynamic = 'force-dynamic';
 const noCache = { 'Cache-Control': 'no-store' };
@@ -72,6 +84,13 @@ export async function POST(req: Request) {
 
   const recordId = typeof body.recordId === 'string' ? body.recordId.trim().slice(0, 80) : '';
   const bypassCache = body.bypassCache === true;
+  const userResume =
+   typeof body.userResume === 'string' ? body.userResume.replace(/\r\n/g, '\n').trim().slice(0, 10_000) : '';
+  const isRewrite = userResume.length >= 30;
+  const rawProjIdx = body.projIdx !== undefined && body.projIdx !== null ? Number(body.projIdx) : NaN;
+  const isSingleProject = Number.isInteger(rawProjIdx) && rawProjIdx >= 0;
+  const projectNote =
+   typeof body.projectNote === 'string' ? body.projectNote.replace(/\r\n/g, '\n').trim().slice(0, 1500) : '';
 
   if (!recordId) {
    throw new AuthError('缺少必要的调研记录 ID。', 400);
@@ -81,6 +100,9 @@ export async function POST(req: Request) {
   const report = rec?.payload?.report || rec?.payload?.partialReport;
   if (!rec || !report) {
    throw new AuthError('未找到对应的 JD 调研报告。', 404);
+  }
+  if (isSingleProject && (!report.resume || !report.resume.projects[rawProjIdx])) {
+   throw new AuthError('未找到要重写的简历项目。', 400);
   }
 
   const enc = new TextEncoder();
@@ -120,7 +142,7 @@ export async function POST(req: Request) {
      let usedUsage: AiTokenUsage | undefined;
      let cachedHit = false;
 
-     if (!bypassCache) {
+     if (!bypassCache && !isRewrite && !isSingleProject) {
       const hit = await readPromptCache<CachedResumePayload>(resumeKey);
       if (hit?.payload?.resume && hit.payload.resume.projects?.length > 0) {
        resume = hit.payload.resume;
@@ -129,78 +151,141 @@ export async function POST(req: Request) {
       }
      }
 
+     const library=!resume&&!isRewrite&&!isSingleProject&&!bypassCache
+      ? await loadTemplateProjects(user.id,recordId) : [];
      if (!resume) {
       const exec = await prepareDeepModelExecution(req, user, body.model, body.thinkingLevel);
       modelLabel = exec.displayLabel;
       send({ type: 'status', model: exec.displayLabel });
 
-      const systemPrompt = getJdResumeSystemPrompt();
-      const userInput = buildJdResumeInput({ kind, source, report });
-      const validate = (txt: string) => Boolean(parseJdReferenceResume(txt, report.roleTitle));
-
-      const splitter = createThinkJsonStreamSplitter({
-       onThoughtDelta: td => {
-        send({ type: 'thought', text: td });
-       },
-       onJsonDelta: jd => {
-        if (jd) send({ type: 'delta', text: jd });
-       },
-      });
-
-      let out: Awaited<ReturnType<typeof runSelectedDeepModelStream>>;
-      try {
-       out = await runSelectedDeepModelStream({
-        model: exec.model,
-        thinkingLevel: exec.thinkingLevel,
-        custom: exec.custom,
-        systemPrompt,
-        userInput,
-        maxTokens: 12288,
-        signal: req.signal,
-        validate,
-        onModel: m => send({ type: 'status', model: m }),
-        onThoughtDelta: td => send({ type: 'thought', text: td }),
-        onTextDelta: td => splitter.push(td),
-        onReset: () => send({ type: 'reset' }),
+      if (isSingleProject && report.resume) {
+       const existingResume = report.resume;
+       const targetProject = existingResume.projects[rawProjIdx];
+       const systemPrompt = getJdSingleProjectRewriteSystemPrompt();
+       const userInput = buildJdSingleProjectRewriteInput({
+        kind,
+        source,
+        report,
+        project: targetProject,
+        projIdx: rawProjIdx,
+        projectNote,
        });
-       splitter.flush();
-      } catch (err) {
-       await exec.refund();
-       throw err;
-      }
+       const validate = (txt: string) => Boolean(parseJdSingleResumeProject(txt, rawProjIdx, targetProject));
 
-      const parsed = parseJdReferenceResume(out.text, report.roleTitle);
-      if (!parsed) {
-       await exec.refund();
-       send({ type: 'error', error: '参考简历解析失败，请再试一次。' });
-       return;
-      }
-      resume = parsed;
-      modelLabel = out.model;
-      usedUsage = out.usage;
+       const splitter = createThinkJsonStreamSplitter({
+        onThoughtDelta: td => {
+         send({ type: 'thought', text: td });
+        },
+        onJsonDelta: jd => {
+         if (jd) send({ type: 'delta', text: jd });
+        },
+       });
 
-      if (!exec.custom) {
-       const extracted = extractThoughtsAndJson(out.text);
-       await writePromptCache(
-        resumeKey,
-        'jd-resume',
-        modelLabel,
-        {
-         resume,
-         rawText: extracted.jsonRaw || out.text,
-         thoughts: (out.thoughts || extracted.thoughts || '').trim(),
-         model: modelLabel,
-         usage: out.usage,
-        } satisfies CachedResumePayload,
-        7 * 24 * 3600_000,
-       );
+       let out: Awaited<ReturnType<typeof runSelectedDeepModelStream>>;
+       try {
+        out = await runSelectedDeepModelStream({
+         model: exec.model,
+         thinkingLevel: exec.thinkingLevel,
+         custom: exec.custom,
+         systemPrompt,
+         userInput,
+         maxTokens: 4096,
+         signal: req.signal,
+         validate,
+         onModel: m => send({ type: 'status', model: m }),
+         onThoughtDelta: td => send({ type: 'thought', text: td }),
+         onTextDelta: td => splitter.push(td),
+         onReset: () => send({ type: 'reset' }),
+        });
+        splitter.flush();
+       } catch (err) {
+        await exec.refund();
+        throw err;
+       }
+
+       const updatedProj = parseJdSingleResumeProject(out.text, rawProjIdx, targetProject);
+       if (!updatedProj) {
+        await exec.refund();
+        send({ type: 'error', error: '项目重写解析失败，请再试一次。' });
+        return;
+       }
+       resume = {
+        ...existingResume,
+        projects: existingResume.projects.map((p, idx) => (idx === rawProjIdx ? updatedProj : p)),
+       };
+       modelLabel = out.model;
+       usedUsage = out.usage;
+      } else {
+       const systemPrompt = isRewrite ? getJdResumeRewriteSystemPrompt() : getJdResumeSystemPrompt();
+       let userInput = isRewrite
+        ? buildJdResumeRewriteInput({ kind, source, report, userResume })
+        : buildJdResumeInput({ kind, source, report });
+       const forcedMode = isRewrite ? 'rewrite' : 'template';
+       userInput+=projectReferencePrompt(library);
+       const parseResume=(txt:string)=>parseJdReferenceResume(txt,report.roleTitle,forcedMode,library);
+       const validate=(txt:string)=>Boolean(parseResume(txt));
+
+       const splitter = createThinkJsonStreamSplitter({
+        onThoughtDelta: td => {
+         send({ type: 'thought', text: td });
+        },
+        onJsonDelta: jd => {
+         if (jd) send({ type: 'delta', text: jd });
+        },
+       });
+
+       let out: Awaited<ReturnType<typeof runSelectedDeepModelStream>>;
+       try {
+        out = await runSelectedDeepModelStream({
+         model: exec.model,
+         thinkingLevel: exec.thinkingLevel,
+         custom: exec.custom,
+         systemPrompt,
+         userInput,
+         maxTokens: 12288,
+         signal: req.signal,
+         validate,
+         onModel: m => send({ type: 'status', model: m }),
+         onThoughtDelta: td => send({ type: 'thought', text: td }),
+         onTextDelta: td => splitter.push(td),
+         onReset: () => send({ type: 'reset' }),
+        });
+        splitter.flush();
+       } catch (err) {
+        await exec.refund();
+        throw err;
+       }
+
+       const parsed = parseResume(out.text);
+       if (!parsed) {
+        await exec.refund();
+        send({ type: 'error', error: '参考简历解析失败，请再试一次。' });
+        return;
+       }
+       resume = parsed;
+       modelLabel = out.model;
+       usedUsage = out.usage;
+
+       if (!library.length && !exec.custom && !isRewrite) {
+        const extracted = extractThoughtsAndJson(out.text);
+        await writePromptCache(
+         resumeKey,
+         'jd-resume',
+         modelLabel,
+         {
+          resume,
+          rawText: extracted.jsonRaw || out.text,
+          thoughts: (out.thoughts || extracted.thoughts || '').trim(),
+          model: modelLabel,
+          usage: out.usage,
+         } satisfies CachedResumePayload,
+         7 * 24 * 3600_000,
+        );
+       }
       }
      }
 
-     const nextReport: JdResearchReport = {
-      ...report,
-      resume,
-     };
+     const nextReport: JdResearchReport = applyDualResumeSlot(report, resume);
      const nextUsage = cachedHit ? rec.payload.usage : combineTokenUsage(rec.payload.usage, usedUsage);
 
      await saveAiInterviewRecord({
@@ -221,7 +306,7 @@ export async function POST(req: Request) {
      });
 
      const allPhasesDone = nextReport.roadmap.every(s => (s.quizzes?.length ?? 0) >= 4);
-     if (rec.status === 'completed' && allPhasesDone && nextReport.questions.length > 0) {
+     if (!library.length && !isRewrite && !isSingleProject && rec.status === 'completed' && allPhasesDone && nextReport.questions.length > 0) {
       const fullKey = rec.payload.cacheKey || `jd-auto-v3:${hashHex}`;
       await writePromptCache(
        fullKey,
@@ -243,6 +328,7 @@ export async function POST(req: Request) {
       type: 'done',
       ok: true,
       cached: cachedHit,
+      ...(isSingleProject ? { projIdx: rawProjIdx } : {}),
       resume,
       report: nextReport,
       usage: nextUsage,

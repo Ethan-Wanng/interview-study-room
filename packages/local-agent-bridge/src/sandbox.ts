@@ -29,15 +29,91 @@ export function getManagedToolsDir(configDir?: string): string {
   return path.join(resolveBridgeConfigDir(configDir), 'tools');
 }
 
-export function ensureEmptySandboxDir(baseTmpDir?: string): string {
-  const dir = path.join(baseTmpDir || os.tmpdir(), SANDBOX_DIR_NAME);
+export function ensureEmptySandboxDir(baseTmpDir?: string, scope?: string): string {
+  const root = path.join(baseTmpDir || os.tmpdir(), SANDBOX_DIR_NAME);
+  const cleanScope = scope ? scope.replace(/[^a-z0-9_-]/gi, '') : '';
+  const dir = cleanScope ? path.join(root, cleanScope) : root;
   fs.mkdirSync(dir, { recursive: true });
   try {
     for (const entry of fs.readdirSync(dir)) {
+      if (!cleanScope && (entry === 'codex' || entry === 'antigravity' || entry === 'workbuddy')) {
+        continue;
+      }
       fs.rmSync(path.join(dir, entry), { recursive: true, force: true });
     }
   } catch {}
   return dir;
+}
+
+const PROXY_CACHE_TTL_MS = 60_000;
+let proxyEnvCache: { at: number; env: Record<string, string> } | null = null;
+
+function normalizeProxyUrl(raw: string): string | null {
+  const trimmed = raw.trim();
+  if (!trimmed) return null;
+  if (/^https?:\/\//i.test(trimmed)) return trimmed;
+  if (/^socks5?:\/\//i.test(trimmed)) return trimmed;
+  if (/^[a-z0-9.-]+:\d{1,5}$/i.test(trimmed)) return `http://${trimmed}`;
+  return null;
+}
+
+/**
+ * Read Windows user-level Internet Settings proxy so background/daemon launches inherit active Clash/V2Ray/system proxies.
+ */
+export function resolveSystemProxyEnv(): Record<string, string> {
+  if (
+    process.env.HTTPS_PROXY ||
+    process.env.https_proxy ||
+    process.env.HTTP_PROXY ||
+    process.env.http_proxy ||
+    process.env.ALL_PROXY ||
+    process.env.all_proxy
+  ) {
+    return {};
+  }
+  if (proxyEnvCache && Date.now() - proxyEnvCache.at < PROXY_CACHE_TTL_MS) {
+    return proxyEnvCache.env;
+  }
+  const env: Record<string, string> = {};
+  if (process.platform === 'win32') {
+    try {
+      const regOut = execFileSync(
+        'reg.exe',
+        ['query', 'HKCU\\Software\\Microsoft\\Windows\\CurrentVersion\\Internet Settings'],
+        { encoding: 'utf8', timeout: 1200, windowsHide: true, stdio: ['ignore', 'pipe', 'ignore'] },
+      );
+      const enableMatch = regOut.match(/ProxyEnable\s+REG_DWORD\s+(0x[0-9a-f]+|\d+)/i);
+      const enabled = enableMatch ? parseInt(enableMatch[1], enableMatch[1].startsWith('0x') ? 16 : 10) !== 0 : false;
+      const serverMatch = regOut.match(/ProxyServer\s+REG_SZ\s+([^\r\n]+)/i);
+      const rawServer = serverMatch?.[1]?.trim() ?? '';
+      if (enabled && rawServer) {
+        if (rawServer.includes('=')) {
+          for (const part of rawServer.split(';')) {
+            const [proto, val] = part.split('=').map(s => s.trim());
+            if (!proto || !val) continue;
+            const url = normalizeProxyUrl(val);
+            if (!url) continue;
+            if (proto.toLowerCase() === 'http') env.HTTP_PROXY = url;
+            else if (proto.toLowerCase() === 'https') env.HTTPS_PROXY = url;
+            else if (proto.toLowerCase() === 'socks' && !env.ALL_PROXY) env.ALL_PROXY = url.replace(/^http:\/\//i, 'socks5://');
+          }
+          if (!env.HTTPS_PROXY && env.HTTP_PROXY) env.HTTPS_PROXY = env.HTTP_PROXY;
+          if (!env.HTTP_PROXY && env.HTTPS_PROXY) env.HTTP_PROXY = env.HTTPS_PROXY;
+        } else {
+          const url = normalizeProxyUrl(rawServer);
+          if (url) {
+            env.HTTP_PROXY = url;
+            env.HTTPS_PROXY = url;
+          }
+        }
+        if (Object.keys(env).length > 0 && !process.env.NO_PROXY && !process.env.no_proxy) {
+          env.NO_PROXY = '127.0.0.1,localhost';
+        }
+      }
+    } catch {}
+  }
+  proxyEnvCache = { at: Date.now(), env };
+  return env;
 }
 
 function resolveCmdShimTarget(cmdPath: string): string | null {
@@ -82,15 +158,40 @@ function getManagedAndVendorCandidates(binName: string, configDir?: string): str
   } else if (lower === 'codex') {
     if (process.platform === 'win32') {
       pushIfFile(path.join(toolsDir, 'codex', 'codex.exe'));
+      const appData = process.env.APPDATA?.trim();
+      const localApp = process.env.LOCALAPPDATA?.trim();
+      const nvmSym = process.env.NVM_SYMLINK?.trim();
+      if (appData) {
+        pushIfFile(path.join(appData, 'npm', 'codex.cmd'));
+        pushIfFile(path.join(appData, 'npm', 'node_modules', '@openai', 'codex', 'bin', 'codex.js'));
+      }
+      if (localApp) {
+        pushIfFile(path.join(localApp, 'Programs', 'codex', 'codex.exe'));
+        pushIfFile(path.join(localApp, 'Microsoft', 'WinGet', 'Links', 'codex.exe'));
+        pushIfFile(path.join(localApp, 'Volta', 'bin', 'codex.exe'));
+      }
+      if (nvmSym) pushIfFile(path.join(nvmSym, 'codex.cmd'));
+      pushIfFile(path.join(os.homedir(), '.cargo', 'bin', 'codex.exe'));
     } else {
       pushIfFile(path.join(toolsDir, 'codex', 'codex'));
+      pushIfFile(path.join(os.homedir(), '.npm-global', 'bin', 'codex'));
+      pushIfFile(path.join(os.homedir(), '.local', 'bin', 'codex'));
+      pushIfFile(path.join(os.homedir(), '.cargo', 'bin', 'codex'));
+      pushIfFile(path.join(os.homedir(), '.volta', 'bin', 'codex'));
+      pushIfFile('/opt/homebrew/bin/codex');
+      pushIfFile('/usr/local/bin/codex');
     }
   } else if (lower === 'codebuddy') {
     if (process.platform === 'win32') {
       pushIfFile(path.join(toolsDir, 'codebuddy', 'node_modules', '.bin', 'codebuddy.cmd'));
       pushIfFile(path.join(toolsDir, 'codebuddy', 'node_modules', '.bin', 'codebuddy.exe'));
+      const appData = process.env.APPDATA?.trim();
+      if (appData) pushIfFile(path.join(appData, 'npm', 'codebuddy.cmd'));
     } else {
       pushIfFile(path.join(toolsDir, 'codebuddy', 'node_modules', '.bin', 'codebuddy'));
+      pushIfFile(path.join(os.homedir(), '.npm-global', 'bin', 'codebuddy'));
+      pushIfFile('/opt/homebrew/bin/codebuddy');
+      pushIfFile('/usr/local/bin/codebuddy');
     }
   } else if (lower === 'node') {
     if (process.platform === 'win32') {
@@ -226,12 +327,14 @@ export function spawnSafeProcess(
   sandboxCwd: string,
   extraEnv?: Record<string, string>,
 ): ChildProcessWithoutNullStreams {
+  const sysProxy = resolveSystemProxyEnv();
+  const hasSysProxy = Object.keys(sysProxy).length > 0;
   return spawn(resolved.command, resolved.args, {
     cwd: sandboxCwd,
     shell: false,
     windowsHide: true,
     stdio: ['pipe', 'pipe', 'pipe'],
-    env: extraEnv ? { ...process.env, ...extraEnv } : process.env,
+    env: hasSysProxy || extraEnv ? { ...sysProxy, ...process.env, ...(extraEnv || {}) } : process.env,
   });
 }
 

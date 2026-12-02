@@ -435,7 +435,7 @@ export default function PlaygroundClient({
  const sendBackToQuiz=()=>{
   if(!activeLaunch?.questionId)return;
   const cleanCode=stripPlaygroundHarness(code,lang);
-  syncCodeBackToQuiz({questionId:activeLaunch.questionId,lang,code:cleanCode||code});
+  syncCodeBackToQuiz({questionId:activeLaunch.syncKey||activeLaunch.questionId,lang,code:cleanCode||code});
   if(activeLaunch.backHref){
    window.location.assign(activeLaunch.backHref);
    return;

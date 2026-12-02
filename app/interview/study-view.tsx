@@ -19,7 +19,7 @@ import AddToNoteButton from '../components/add-to-note';
 export type Question={id:string;track:string;category:string;section:string;title:string;blocks:{type:string;text:string}[];sourceParagraph:number;mine:boolean};
 
 // 一个学科（或我的题库）里的沉浸式背题页：筛选、逐题回忆、看答案、打分。
-export default function StudyView({track,questions,data,links,member,onRate,onAdd,onEdit,onDelete,initial}:{initial?:string;track:TrackStat;questions:Question[];data:StudyState|null;links:Record<string,LevelLink>;member:boolean;onRate:(id:string,rating:string)=>Promise<StudyState|null>;onAdd:()=>void;onEdit:(id:string)=>void;onDelete:(id:string)=>Promise<void>}){
+export default function StudyView({track,questions,data,links,member,onRate,onAdd,onEdit,onDelete,initial,backHref,onBackToHome}:{initial?:string;track:TrackStat;questions:Question[];data:StudyState|null;links:Record<string,LevelLink>;member:boolean;onRate:(id:string,rating:string)=>Promise<StudyState|null>;onAdd:()=>void;onEdit:(id:string)=>void;onDelete:(id:string)=>Promise<void>;backHref?:string;onBackToHome?:()=>void}){
  const {locale,t}=useI18n(),L=(zh:string,en:string)=>locale==='en'?en:zh;
  const target=initial?questions.find(x=>x.id===initial):undefined;
  const [tab,setTab]=useState('new'),[section,setSection]=useState('all'),[selected,setSelected]=useState(target?.id??''),[show,setShow]=useState(false),[notice,setNotice]=useState(''),[search,setSearch]=useState(target?.title??''),[saving,setSaving]=useState(false);
@@ -32,7 +32,7 @@ export default function StudyView({track,questions,data,links,member,onRate,onAd
  async function rate(r:string){if(!q||saving)return;const next=list[index+1]??list[index-1];setSaving(true);const d=await onRate(q.id,r);setSaving(false);if(d){const p=d.progress.find(p=>p.question_id===q.id);setNotice(L(`已保存「${label(r)}」 · 下次复习：${p?.due}`,`Saved “${label(r)}” · next review ${p?.due}`));if(next)setSelected(next.id);setShow(false)}}
  const studyQuiz:TutorQuiz|null=q?{type:L('面试题','Interview'),q:q.title.slice(0,4000),answer:(q.blocks.map(b=>b.type==='code'?`\`\`\`\n${b.text}\n\`\`\`` :b.text).join('\n\n')||'（暂无参考答案）').slice(0,12000),explain:([t(q.category),q.section!==q.category?t(q.section):'',record?`当前掌握记录：${label(record.rating)}（下次复习 ${record.due}）`:''].filter(Boolean).join(' · ')||'面试题').slice(0,6000)}:null;
  return <main className="page-body iv-study focus-mode">
-  <div className="iv-bar"><button type="button" className="button secondary iv-back" onClick={()=>window.history.back()}><ArrowLeft size={16}/>{L('全部学科','All subjects')}</button>
+  <div className="iv-bar">{backHref&&<a className="button secondary iv-back" href={backHref}><ArrowLeft size={16}/>{L('返回上一页','Back')}</a>}<button type="button" className="button secondary iv-back" onClick={()=>{if(onBackToHome)onBackToHome();else window.history.back()}}><ArrowLeft size={16}/>{L('全部学科','All subjects')}</button>
    {track.id===MINE||member?<button type="button" className="button secondary" onClick={onAdd}><Plus size={16}/>{L('添加我的题目','Add my question')}</button>:null}</div>
   {notice&&<div className="notice" role="status"><Check size={16}/>{notice}</div>}
   <div className="study-toolbar">
@@ -58,6 +58,7 @@ export default function StudyView({track,questions,data,links,member,onRate,onAd
   {studyQuiz&&q&&<AiDock
    chatKey={`interview:${track.id}:${q.id}`}
    context={{kind:'recite',quiz:studyQuiz}}
+   noteBackHref={`/interview?track=${encodeURIComponent(track.id)}&q=${encodeURIComponent(q.id)}`}
    hello={L('我能看到你当前在背的这道面试题和参考答案。可以直接问我答案要点、原理比喻，或者让我模拟面试官追问你：','I can see the interview question and reference answer you are studying. Ask me for key points, a plain explanation, or mock follow-up questions:')}
    prompts={[L('这道面试题怎么答最清晰？','How should I structure this answer?'),L('用大白话和例子讲透原理','Explain the core idea simply with an example'),L('面试官可能接着追问什么？','What follow-up questions might come up?')]}
   />}

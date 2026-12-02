@@ -1,6 +1,7 @@
 'use client';
 import {stripTypeScript} from './ts-strip';
 import {runSqlInWorker} from './sql-runner';
+import {PyodideUnavailableError,runPythonInWorker} from './python-runner';
 import type {PlaygroundLang} from './playground-bridge';
 
 export type PlaygroundEvent={
@@ -228,6 +229,16 @@ export async function runPlaygroundCode(
  }
  if(lang==='sql'){
   return runSqlInWorker(code,{signal:opts.signal,timeoutMs:8000});
+ }
+ if(lang==='python'){
+  try{
+   return await runPythonInWorker(code,{signal:opts.signal,timeoutMs:10_000});
+  }catch(e){
+   if(!(e instanceof PyodideUnavailableError))throw e;
+   if(opts.signal?.aborted){
+    return {ok:false,stdout:'',stderr:'',compileErrors:'',exitCode:130,durationMs:0,runner:'Browser Python Sandbox (Pyodide WASM)'};
+   }
+  }
  }
  const r=await fetch('/api/playground/run',{
   method:'POST',

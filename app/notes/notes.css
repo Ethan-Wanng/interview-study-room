@@ -500,8 +500,17 @@ html.dark .nb-book-frame.paper-auto{
  color:var(--paper-body);
  user-select:text;
 }
+.nb-h1{font-size:21px;font-weight:850;color:var(--paper-ink);margin:16px 0 10px;letter-spacing:-0.015em}
 .nb-h2{font-size:19px;font-weight:800;color:var(--paper-ink);margin:14px 0 8px}
 .nb-h3{font-size:16.5px;font-weight:750;color:var(--paper-ink);margin:12px 0 6px}
+.nb-h4{font-size:15px;font-weight:700;color:var(--paper-ink);margin:10px 0 6px}
+.nb-del{text-decoration:line-through;opacity:.68}
+.nb-table-wrap{margin:12px 0 16px;overflow-x:auto;border:1px solid var(--paper-border);border-radius:10px}
+.nb-table{width:100%;border-collapse:collapse;font-size:14px;line-height:1.6}
+.nb-table th,.nb-table td{padding:8px 12px;border-bottom:1px solid var(--paper-border);border-right:1px solid var(--paper-border);text-align:left;vertical-align:top}
+.nb-table th:last-child,.nb-table td:last-child{border-right:0}
+.nb-table tr:last-child td{border-bottom:0}
+.nb-table th{font-weight:700;color:var(--paper-ink);background:color-mix(in srgb,var(--paper-ink) 5%,transparent)}
 .nb-p{margin:0 0 12px;white-space:pre-wrap}
 .nb-list,.nb-todo-list{margin:0 0 14px;padding-left:22px}
 .nb-list li{margin-bottom:4px}

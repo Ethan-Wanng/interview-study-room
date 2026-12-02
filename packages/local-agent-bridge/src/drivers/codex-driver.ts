@@ -185,6 +185,8 @@ export class CodexAppServerDriver implements LocalAgentDriver {
  private rpc: JsonRpcStdioClient | null = null;
  private connectingPromise: Promise<CodexDiscovery> | null = null;
  private discovery: CodexDiscovery | null = null;
+ private lastKnownDiscovery: CodexDiscovery | null = null;
+ private sandboxDir: string | undefined;
  private binaryPath: string | undefined;
  private cachedVersion: string | undefined;
  private turnListeners = new Set<CodexTurnListener>();
@@ -194,22 +196,39 @@ export class CodexAppServerDriver implements LocalAgentDriver {
   return process.env.CODEX_BIN?.trim() || 'codex';
  }
 
+ private fallbackDiscovery(): CodexDiscovery {
+  return (
+   this.lastKnownDiscovery ?? {
+    models: [
+     {
+      id: 'default',
+      label: 'Codex 默认模型',
+      thinkingLevels: ['low', 'medium', 'high', 'xhigh'],
+      defaultThinkingLevel: 'medium',
+     },
+    ],
+    defaultModel: 'default',
+   }
+  );
+ }
+
  private async ensureConnected(): Promise<{ rpc: JsonRpcStdioClient; discovery: CodexDiscovery; sandboxDir: string }> {
-  const sandboxDir = ensureEmptySandboxDir();
-  if (this.rpc && !this.rpc.isClosed() && this.discovery) {
-   return { rpc: this.rpc, discovery: this.discovery, sandboxDir };
+  if (this.rpc && !this.rpc.isClosed() && this.discovery && this.sandboxDir) {
+   return { rpc: this.rpc, discovery: this.discovery, sandboxDir: this.sandboxDir };
   }
 
   if (this.connectingPromise) {
    const discovery = await this.connectingPromise;
-   if (!this.rpc || this.rpc.isClosed()) {
+   if (!this.rpc || this.rpc.isClosed() || !this.sandboxDir) {
     throw new BridgeError('upstream_error', 'OpenAI Codex 连接意外中断');
    }
-   return { rpc: this.rpc, discovery, sandboxDir };
+   return { rpc: this.rpc, discovery, sandboxDir: this.sandboxDir };
   }
 
   this.connectingPromise = (async () => {
    await this.dispose();
+   const sandboxDir = ensureEmptySandboxDir(undefined, 'codex');
+   this.sandboxDir = sandboxDir;
    const binName = this.resolveBin();
    const resolved = resolveSafeCommand(binName, ['app-server']);
    if (!resolved) {
@@ -217,8 +236,14 @@ export class CodexAppServerDriver implements LocalAgentDriver {
    }
    this.binaryPath = resolved.displayPath;
 
-   const ver = await probeCommandVersion(binName, sandboxDir, 4500);
-   this.cachedVersion = ver?.version;
+   const verPromise = this.cachedVersion
+    ? Promise.resolve(null)
+    : probeCommandVersion(binName, sandboxDir, 2500)
+       .then(ver => {
+        if (ver?.version) this.cachedVersion = ver.version;
+        return ver;
+       })
+       .catch(() => null);
 
    const child = spawnSafeProcess(resolved, sandboxDir);
    const rpc = new JsonRpcStdioClient(child);
@@ -258,7 +283,7 @@ export class CodexAppServerDriver implements LocalAgentDriver {
    });
 
    try {
-    // Strict 2-step Codex handshake: initialize -> initialized notification -> model/list
+    // Strict 2-step Codex handshake: initialize -> initialized notification
     await rpc.request(
      'initialize',
      {
@@ -268,12 +293,26 @@ export class CodexAppServerDriver implements LocalAgentDriver {
        version: BRIDGE_VERSION,
       },
      },
-     20_000,
+     15_000,
     );
     rpc.notify('initialized', {});
+    await verPromise;
 
-    const modelRes = await rpc.request('model/list', {}, 20_000);
-    const disc = parseCodexModels(modelRes);
+    // Soft model/list discovery: transient timeouts/network jitter must not kill a live initialized app-server
+    let disc: CodexDiscovery;
+    try {
+     const modelRes = await rpc.request('model/list', {}, 6_000);
+     disc = parseCodexModels(modelRes);
+     this.lastKnownDiscovery = disc;
+    } catch (modelErr) {
+     const rawModelMsg = modelErr instanceof Error ? modelErr.message : String(modelErr);
+     const fullModelMsg = [rawModelMsg, rpc.stderrSummary()].filter(Boolean).join(' | ');
+     if (AUTH_ERR_RE.test(fullModelMsg) || (modelErr instanceof JsonRpcError && Math.abs(modelErr.code) === 401)) {
+      throw modelErr;
+     }
+     disc = this.fallbackDiscovery();
+    }
+
     this.discovery = disc;
     return disc;
    } catch (err) {
@@ -289,10 +328,10 @@ export class CodexAppServerDriver implements LocalAgentDriver {
 
   try {
    const discovery = await this.connectingPromise;
-   if (!this.rpc) {
+   if (!this.rpc || !this.sandboxDir) {
     throw new BridgeError('upstream_error', 'OpenAI Codex 启动失败');
    }
-   return { rpc: this.rpc, discovery, sandboxDir };
+   return { rpc: this.rpc, discovery, sandboxDir: this.sandboxDir };
   } finally {
    this.connectingPromise = null;
   }
@@ -364,13 +403,67 @@ export class CodexAppServerDriver implements LocalAgentDriver {
   }
  }
 
+ private async startThreadWithCompat(
+  rpc: JsonRpcStdioClient,
+  sandboxDir: string,
+  resolvedModel: string | undefined,
+  systemWithConstraints: string,
+  allowWebSearch?: boolean,
+ ): Promise<{ threadRes: Record<string, unknown>; usedDeveloperInstructions: boolean }> {
+  let usedDeveloperInstructions = true;
+  let threadRes: Record<string, unknown>;
+  const baseThreadParams: Record<string, unknown> = {
+   ...(resolvedModel ? { model: resolvedModel } : {}),
+   cwd: sandboxDir,
+   sandbox: 'read-only',
+   approvalPolicy: 'never',
+   ephemeral: true,
+  };
+  const fullThreadParams: Record<string, unknown> = {
+   ...baseThreadParams,
+   developerInstructions: systemWithConstraints,
+   ...(allowWebSearch ? { webSearch: 'live' } : {}),
+  };
+
+  try {
+   threadRes = (await rpc.request('thread/start', fullThreadParams, 20_000)) as Record<string, unknown>;
+  } catch (err) {
+   if (err instanceof JsonRpcError && /developerInstructions|webSearch|unknown|invalid/i.test(err.message)) {
+    const retryWithDev = !/developerInstructions/i.test(err.message);
+    if (retryWithDev) {
+     try {
+      threadRes = (await rpc.request(
+       'thread/start',
+       { ...baseThreadParams, developerInstructions: systemWithConstraints },
+       20_000,
+      )) as Record<string, unknown>;
+     } catch (err2) {
+      if (err2 instanceof JsonRpcError && /developerInstructions|unknown|invalid/i.test(err2.message)) {
+       usedDeveloperInstructions = false;
+       threadRes = (await rpc.request('thread/start', baseThreadParams, 20_000)) as Record<string, unknown>;
+      } else {
+       throw err2;
+      }
+     }
+    } else {
+     usedDeveloperInstructions = false;
+     threadRes = (await rpc.request('thread/start', baseThreadParams, 20_000)) as Record<string, unknown>;
+    }
+   } else {
+    throw err;
+   }
+  }
+  return { threadRes, usedDeveloperInstructions };
+ }
+
  streamTurn(input: StreamTurnInput): Promise<void> {
   const run = async () => {
    if (input.signal.aborted) {
     throw new BridgeError('aborted', '已取消');
    }
 
-   const { rpc, discovery, sandboxDir } = await this.ensureConnected();
+   const hadExistingRpc = Boolean(this.rpc && !this.rpc.isClosed() && this.discovery);
+   let conn = await this.ensureConnected();
    if (input.signal.aborted) {
     throw new BridgeError('aborted', '已取消');
    }
@@ -388,56 +481,49 @@ export class CodexAppServerDriver implements LocalAgentDriver {
     .join('\n\n');
 
    const requested = input.model?.trim();
-   const resolvedModel =
+   const pickResolvedModel = (disc: CodexDiscovery) =>
     requested && requested !== 'default'
      ? requested
-     : discovery.defaultModel && discovery.defaultModel !== 'default'
-       ? discovery.defaultModel
+     : disc.defaultModel && disc.defaultModel !== 'default'
+       ? disc.defaultModel
        : undefined;
 
-   let usedDeveloperInstructions = true;
-   let threadRes: Record<string, unknown>;
-   const baseThreadParams: Record<string, unknown> = {
-    ...(resolvedModel ? { model: resolvedModel } : {}),
-    cwd: sandboxDir,
-    sandbox: 'read-only',
-    approvalPolicy: 'never',
-    ephemeral: true,
-   };
-   const fullThreadParams: Record<string, unknown> = {
-    ...baseThreadParams,
-    developerInstructions: systemWithConstraints,
-    ...(input.allowWebSearch ? { webSearch: 'live' } : {}),
-   };
-
+   let resolvedModel = pickResolvedModel(conn.discovery);
+   let threadStarted: { threadRes: Record<string, unknown>; usedDeveloperInstructions: boolean };
    try {
-    threadRes = (await rpc.request('thread/start', fullThreadParams, 20_000)) as Record<string, unknown>;
-   } catch (err) {
-    if (err instanceof JsonRpcError && /developerInstructions|webSearch|unknown|invalid/i.test(err.message)) {
-     const retryWithDev = !/developerInstructions/i.test(err.message);
-     if (retryWithDev) {
-      try {
-       threadRes = (await rpc.request(
-        'thread/start',
-        { ...baseThreadParams, developerInstructions: systemWithConstraints },
-        20_000,
-       )) as Record<string, unknown>;
-      } catch (err2) {
-       if (err2 instanceof JsonRpcError && /developerInstructions|unknown|invalid/i.test(err2.message)) {
-        usedDeveloperInstructions = false;
-        threadRes = (await rpc.request('thread/start', baseThreadParams, 20_000)) as Record<string, unknown>;
-       } else {
-        throw err2;
-       }
-      }
-     } else {
-      usedDeveloperInstructions = false;
-      threadRes = (await rpc.request('thread/start', baseThreadParams, 20_000)) as Record<string, unknown>;
-     }
+    threadStarted = await this.startThreadWithCompat(
+     conn.rpc,
+     conn.sandboxDir,
+     resolvedModel,
+     systemWithConstraints,
+     input.allowWebSearch,
+    );
+   } catch (threadErr) {
+    const rawMsg = threadErr instanceof Error ? threadErr.message : String(threadErr);
+    if (
+     hadExistingRpc &&
+     !input.signal.aborted &&
+     !AUTH_ERR_RE.test(rawMsg) &&
+     !(threadErr instanceof JsonRpcError && Math.abs(threadErr.code) === 401)
+    ) {
+     await this.dispose();
+     conn = await this.ensureConnected();
+     if (input.signal.aborted) throw new BridgeError('aborted', '已取消');
+     resolvedModel = pickResolvedModel(conn.discovery);
+     threadStarted = await this.startThreadWithCompat(
+      conn.rpc,
+      conn.sandboxDir,
+      resolvedModel,
+      systemWithConstraints,
+      input.allowWebSearch,
+     );
     } else {
-     throw err;
+     throw threadErr;
     }
    }
+
+   const { rpc, discovery } = conn;
+   const { threadRes, usedDeveloperInstructions } = threadStarted;
 
    const threadObj = threadRes?.thread && typeof threadRes.thread === 'object' ? (threadRes.thread as Record<string, unknown>) : null;
    const threadId =

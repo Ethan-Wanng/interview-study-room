@@ -8,7 +8,6 @@ import {Dialog,DialogContent,DialogHeader,DialogTitle,DialogDescription} from '@
 import type {Animation} from './animations/types';
 import {Progress} from '@/components/ui/progress';
 import {useI18n} from '../components/i18n';
-import TitleTip from '../components/title-tip';
 
 
 import {aiQuizTypes,examKindNames,PAPER_QUESTIONS,trainingCap,rankAt,tierAt,type AiQuiz,type AiQuizType,type Exam} from '@/content/journey';
@@ -29,6 +28,7 @@ import {useDockPresence} from './ai-dock';
 import {rankCard} from '@/lib/text-match';
 import {noteLocalWrite} from '@/app/components/cloud-sync';
 import {subjectPlaygroundLang} from '@/lib/playground-bridge';
+import {classifySafeHref} from '@/lib/safe-href';
 import {answeredCount,cleanDrafts,parseQuizMap,quizSlot,readRawQuizStore,removeQuizSession,subscribeQuizSessions,writeQuizSession,type SavedQuizSession} from '@/lib/quiz-session';
 const CARRY_RATE=0.8;
 
@@ -79,10 +79,20 @@ export default function JourneyClient({username,subject,interviews}:{username:st
  const savedQuizList=useMemo(()=>Object.values(savedQuizzes).sort((a,b)=>b.updatedAt-a.updatedAt),[savedQuizzes]);
  const draftsRef=useRef<Record<string,string>>({}),draftTimerRef=useRef<ReturnType<typeof setTimeout>|undefined>(undefined),saveHintTimerRef=useRef<ReturnType<typeof setTimeout>|undefined>(undefined);
  const [justSaved,setJustSaved]=useState(false);
+ const [jumpBack,setJumpBack]=useState('');
  // 每进入一个新画面就写入浏览器历史，浏览器“返回”可以逐级退回；答题过程中的变化只替换当前记录。
- const setView=(v:View)=>{window.history.pushState({...window.history.state,aiView:v},'');setViewState(v)};
- const replaceView=(v:View)=>{window.history.replaceState({...window.history.state,aiView:v},'');setViewState(v)};
- useEffect(()=>{window.history.replaceState({...window.history.state,aiView:{kind:'map'}},'');const onPop=(e:PopStateEvent)=>{const next=(e.state?.aiView as View)??{kind:'map'};draftsRef.current=next.kind==='quiz'?{...(next.drafts??{})}:{};setViewState(next)};window.addEventListener('popstate',onPop);return()=>window.removeEventListener('popstate',onPop)},[]);
+ const setView=(v:View)=>{
+  const nextBack=v.kind==='map'?'':(typeof window.history.state?.aiBack==='string'?window.history.state.aiBack:'');
+  if(v.kind==='map')setJumpBack('');
+  window.history.pushState({...window.history.state,aiView:v,aiBack:nextBack},'');
+  setViewState(v);
+ };
+ const replaceView=(v:View,backOverride?:string)=>{
+  const nextBack=backOverride!==undefined?backOverride:(typeof window.history.state?.aiBack==='string'?window.history.state.aiBack:'');
+  if(backOverride!==undefined)setJumpBack(backOverride);
+  window.history.replaceState({...window.history.state,aiView:v,aiBack:nextBack},'');
+  setViewState(v);
+ };
  const saved=useMemo<Saved>(()=>{try{if(!raw)return empty;const p={...empty,...JSON.parse(raw)} as Saved;const best:Record<string,number>={};for(const [k,v] of Object.entries(p.best??{}))if(typeof v==='number')best[k]=v>1?v/PAPER_TOTAL:v;return {...p,best}}catch{return empty}},[raw]);
  function persist(next:Saved){try{localStorage.setItem(key,JSON.stringify({...next,carried:true}))}catch{}noteLocalWrite(key);window.dispatchEvent(new Event(changed))}
  const quizSlotOf=(v:QuizView)=>quizSlot(v.mode,v.level!==undefined?levels[v.level]?.id:undefined,v.exam);
@@ -101,7 +111,7 @@ export default function JourneyClient({username,subject,interviews}:{username:st
   clearTimeout(saveHintTimerRef.current);
   saveHintTimerRef.current=setTimeout(()=>setJustSaved(false),1600);
  }
- function resumeQuiz(s:SavedQuizSession){
+ function resumeQuiz(s:SavedQuizSession,replace?:boolean,backOverride?:string){
   const li=s.levelId?levels.findIndex(l=>l.id===s.levelId):-1;
   if(s.mode==='level'&&li<0){removeQuizSession(quizKey,s.slot);return}
   const items:Item[]=[],results:(Result|null)[]=[];
@@ -115,7 +125,8 @@ export default function JourneyClient({username,subject,interviews}:{username:st
   if(!items.length){removeQuizSession(quizKey,s.slot);return}
   const index=Math.min(Math.max(0,s.index),items.length-1),drafts={...(s.drafts??{})};
   draftsRef.current=drafts;setJustSaved(false);
-  setView({kind:'quiz',mode:s.mode,level:s.mode==='level'?li:undefined,exam:s.examId,items,index,results,drafts});
+  const nextView:View={kind:'quiz',mode:s.mode,level:s.mode==='level'?li:undefined,exam:s.examId,items,index,results,drafts};
+  if(replace)replaceView(nextView,backOverride);else setView(nextView);
  }
  useEffect(()=>{
   if(view.kind!=='quiz')return;
@@ -138,7 +149,7 @@ export default function JourneyClient({username,subject,interviews}:{username:st
  const pool=allQuestions.filter(q=>unlocked(levels.findIndex(l=>l.id===q.level)));
  const sourceName=(levelId:string)=>{const li=levels.findIndex(l=>l.id===levelId);return li>=0?L(`第 ${li+1} 关 · ${levels[li].title}`,`Level ${li+1} · ${levels[li].title}`):(examById(levelId)?.title??levelId)};
  function start(mode:Mode,level?:number,examId?:string){const e=examById(examId);const source=mode==='exam'&&e?(e.kind==='training'?rotate(e.id,examQuestions.filter(q=>q.level===e.id),examSize(e)):shuffle(examQuestions.filter(q=>q.level===e.id)).slice(0,examSize(e))):mode==='level'?allQuestions.filter(q=>q.level===levels[level!].id):mode==='random'?shuffle(pool).slice(0,10):shuffle(mistakes.map(id=>byId.get(id)!));const items=source.map(toItem);if(items.length){removeQuizSession(quizKey,quizSlot(mode,level!==undefined?levels[level]?.id:undefined,examId));draftsRef.current={};setJustSaved(false);setView({kind:'quiz',mode,level,exam:examId,items,index:0,results:items.map(()=>null),drafts:{}})}}
- function startList(mode:Mode,list:BankEntry[]){const items=(list.length>1?shuffle(list):list).map(toItem);if(items.length){if(mode==='mistakes'||items.length>1)removeQuizSession(quizKey,quizSlot(mode));draftsRef.current={};setJustSaved(false);setView({kind:'quiz',mode,items,index:0,results:items.map(()=>null),drafts:{}})}}
+ function startList(mode:Mode,list:BankEntry[],replace?:boolean,backOverride?:string){const items=(list.length>1?shuffle(list):list).map(toItem);if(items.length){if(mode==='mistakes'||items.length>1)removeQuizSession(quizKey,quizSlot(mode));draftsRef.current={};setJustSaved(false);const nextView:View={kind:'quiz',mode,items,index:0,results:items.map(()=>null),drafts:{}};if(replace)replaceView(nextView,backOverride);else setView(nextView)}}
  // 从一道题直接到讲它的那张学习卡片：关卡里的题在本关的卡片里找最相关的一张；训练和考试的题在它覆盖的阶段里找，找不到才打开训练页。
  function openSource(e:BankEntry,backTo?:{kind:'recite'}){const text=[e.quiz.q,answerText(e.quiz,L),e.quiz.explain].join('\n'),li=levels.findIndex(l=>l.id===e.level);
   if(li>=0){const c=rankCard(levels[li].lessons,text).index;setView({kind:'learn',level:li,card:c<0?undefined:c,backTo});return}
@@ -152,33 +163,69 @@ export default function JourneyClient({username,subject,interviews}:{username:st
  // 正式考试作答时不显示全站的 AI 老师。
  useDockPresence(view.kind==='paper');
  // 从「训练」页带 ?exam=ID 进来时，直接打开对应的训练或考试。
- useEffect(()=>{const id=new URLSearchParams(window.location.search).get('exam');if(!id||!subject.exams.some(e=>e.id===id))return;const t=setTimeout(()=>setViewState({kind:'exam',id}));return()=>clearTimeout(t)},[subject]);
  // 从「面试」题目上的“对应关卡”链接（?level=ID）进来时，直接打开这一关的学习卡片（只看卡片，不受解锁限制）。
  // 带 &card=N（从 1 开始）时直接翻到第 N 张卡片；带 ?resume=SLOT（从笔记/操场返回）时恢复完整练习进度；
  // ?quiz=题目ID 若有包含该题的当前练习进度优先恢复完整进度，否则打开单题练习。
- useEffect(()=>{const p=new URLSearchParams(window.location.search),id=p.get('level'),li=id?subject.levels.findIndex(l=>l.id===id):-1,card=Number(p.get('card'))||0,quiz=p.get('quiz'),resume=p.get('resume'),viewParam=p.get('view');
-  if(viewParam==='recite'){const t=setTimeout(()=>setView({kind:'recite'}));return()=>clearTimeout(t)}
-  if(resume){
-   const found=parseQuizMap(readRawQuizStore(quizKey))[resume];
-   if(found){
-    const targetIdx=quiz?found.items.findIndex(x=>x.id===quiz):-1;
-    const restored=targetIdx>=0?{...found,index:targetIdx}:found;
-    const t=setTimeout(()=>resumeQuiz(restored));
-    return()=>clearTimeout(t);
+ // 同时处理浏览器“返回”及从 AI 问答链接跳转后的历史状态恢复。
+ useEffect(()=>{
+  const isValidView=(v:unknown):v is View=>{
+   if(!v||typeof v!=='object')return false;
+   const k=(v as {kind?:unknown}).kind;
+   if(k==='map'||k==='mistakes'||k==='recite'||k==='videos'||k==='lazy')return true;
+   if(k==='learn'){const lv=(v as {level?:unknown}).level;return typeof lv==='number'&&lv>=0&&lv<levels.length}
+   if(k==='video'){const id=(v as {id?:unknown}).id;return typeof id==='string'&&Boolean(animationById(id))}
+   if(k==='exam'||k==='paper'){const id=(v as {id?:unknown}).id;return typeof id==='string'&&Boolean(examById(id))}
+   if(k==='quiz'||k==='result'){const qv=v as {items?:unknown;results?:unknown};return Array.isArray(qv.items)&&qv.items.length>0&&Array.isArray(qv.results)}
+   return false;
+  };
+  const onPop=(e:PopStateEvent)=>{
+   const next=isValidView(e.state?.aiView)?e.state.aiView:{kind:'map'} as View;
+   draftsRef.current=next.kind==='quiz'?{...(next.drafts??{})}:{};
+   setJumpBack(typeof e.state?.aiBack==='string'?e.state.aiBack:'');
+   setViewState(next);
+  };
+  window.addEventListener('popstate',onPop);
+  const t=setTimeout(()=>{
+   const p=new URLSearchParams(window.location.search),rawBack=p.get('back')??'';
+   const safeBack=classifySafeHref(rawBack);
+   const validBack=safeBack&&!safeBack.external?safeBack.href:'';
+   const stateView=window.history.state?.aiView;
+   if(isValidView(stateView)){
+    draftsRef.current=stateView.kind==='quiz'?{...(stateView.drafts??{})}:{};
+    setJumpBack(typeof window.history.state?.aiBack==='string'?window.history.state.aiBack:'');
+    setViewState(stateView);
+    return;
    }
-  }
-  if(li>=0){const t=setTimeout(()=>setView({kind:'learn',level:li,card:card>0?card-1:undefined}));return()=>clearTimeout(t)}
-  if(quiz){
-   const sessions=Object.values(parseQuizMap(readRawQuizStore(quizKey))).sort((a,b)=>b.updatedAt-a.updatedAt);
-   const matched=sessions.find(s=>s.items[s.index]?.id===quiz)||sessions.find(s=>s.items.length>1&&s.items.some(x=>x.id===quiz));
-   if(matched){
-    const targetIdx=matched.items.findIndex(x=>x.id===quiz);
-    const restored=targetIdx>=0?{...matched,index:targetIdx}:matched;
-    const t=setTimeout(()=>resumeQuiz(restored));
-    return()=>clearTimeout(t);
+   const examId=p.get('exam');
+   if(examId&&subject.exams.some(e=>e.id===examId)){replaceView({kind:'exam',id:examId},validBack);return}
+   const id=p.get('level'),li=id?subject.levels.findIndex(l=>l.id===id):-1,card=Number(p.get('card'))||0,quiz=p.get('quiz'),resume=p.get('resume'),viewParam=p.get('view');
+   if(viewParam==='recite'){replaceView({kind:'recite'},validBack);return}
+   if(resume){
+    const found=parseQuizMap(readRawQuizStore(quizKey))[resume];
+    if(found){
+     const targetIdx=quiz?found.items.findIndex(x=>x.id===quiz):-1;
+     const restored=targetIdx>=0?{...found,index:targetIdx}:found;
+     resumeQuiz(restored,true,validBack);
+     return;
+    }
    }
-   const hit=byId.get(quiz);if(hit){const t=setTimeout(()=>startList('random',[hit]));return()=>clearTimeout(t)}
-  }},[subject]); // eslint-disable-line react-hooks/exhaustive-deps
+   if(li>=0){replaceView({kind:'learn',level:li,card:card>0?card-1:undefined},validBack);return}
+   if(quiz){
+    const sessions=Object.values(parseQuizMap(readRawQuizStore(quizKey))).sort((a,b)=>b.updatedAt-a.updatedAt);
+    const matched=sessions.find(s=>s.items[s.index]?.id===quiz)||sessions.find(s=>s.items.length>1&&s.items.some(x=>x.id===quiz));
+    if(matched){
+     const targetIdx=matched.items.findIndex(x=>x.id===quiz);
+     const restored=targetIdx>=0?{...matched,index:targetIdx}:matched;
+     resumeQuiz(restored,true,validBack);
+     return;
+    }
+    const hit=byId.get(quiz);
+    if(hit){startList('random',[hit],true,validBack);return}
+   }
+   window.history.replaceState({...window.history.state,aiView:{kind:'map'},aiBack:''},'');
+  },0);
+  return()=>{clearTimeout(t);window.removeEventListener('popstate',onPop)};
+ },[subject]); // eslint-disable-line react-hooks/exhaustive-deps
  function answer(r:Result){if(view.kind!=='quiz'||view.results[view.index])return;const it=view.items[view.index];delete draftsRef.current[it.id];clearTimeout(draftTimerRef.current);const results=[...view.results];results[view.index]=r;const nextView:QuizView={...view,results,drafts:{...draftsRef.current}};replaceView(nextView);persistQuiz(nextView,draftsRef.current)}
  function stepQuiz(v:QuizView,nextIndex:number){clearTimeout(draftTimerRef.current);const nextView:QuizView={...v,index:nextIndex,drafts:{...draftsRef.current}};replaceView(nextView);persistQuiz(nextView,draftsRef.current)}
  function updateDraft(v:QuizView,id:string,val:string){
@@ -200,9 +247,23 @@ export default function JourneyClient({username,subject,interviews}:{username:st
  useEffect(()=>{if(!raw||saved.carried)return;let passed=saved.passed;
   for(const e of exams)if(saved.passed.includes(e.id)&&(saved.best[e.id]??0)>=CARRY_RATE)passed=passExam(passed,e);
   persist({...saved,passed})},[raw]); // eslint-disable-line react-hooks/exhaustive-deps
+ // 子专题首次进入时，从旧版后端通用进度继承对应已通过关卡（仅在当前子专题尚未写入过本地进度时执行一次）。
+ useEffect(()=>{
+  if(!ready||raw||!subject.migrateFrom)return;
+  try{
+   const legacyRaw=localStorage.getItem(subject.migrateFrom.storageKey+(username||'guest'));
+   if(!legacyRaw)return;
+   const legacy=JSON.parse(legacyRaw) as {passed?:unknown};
+   if(!Array.isArray(legacy.passed)||!legacy.passed.length)return;
+   const validIds=new Set(levels.map(l=>l.id));
+   const mapped=[...new Set(legacy.passed.flatMap(id=>typeof id==='string'?(subject.migrateFrom!.levelMap[id]??[]):[]).filter(id=>validIds.has(id)))];
+   if(mapped.length)persist({best:{},passed:mapped,mistakes:[],carried:true});
+  }catch{}
+ },[ready,raw,subject.id,username]); // eslint-disable-line react-hooks/exhaustive-deps
  const header=<SiteHeader active={fromPractice?'practice':'learn'} username={username}/>;
  const examView=view.kind==='exam'||view.kind==='paper'||((view.kind==='quiz'||view.kind==='result')&&view.mode==='exam');
- const back=fromPractice&&examView?<a className="ai-back" href={`/practice/${subject.id}`} onClick={()=>{if(view.kind==='quiz'){clearTimeout(draftTimerRef.current);persistQuiz(view,draftsRef.current)}}}><ArrowLeft size={16}/>{L("返回训练","Back to practice")}</a>:<button className="ai-back" onClick={()=>{if(view.kind==='quiz'){clearTimeout(draftTimerRef.current);persistQuiz(view,draftsRef.current)}setView({kind:'map'})}}><ArrowLeft size={16}/>{L("返回关卡","Back to levels")}</button>,viewBack=(backTo?:{kind:'recite'})=>backTo?<button className="ai-back" onClick={()=>setView(backTo)}><ArrowLeft size={16}/>{L('返回背题模式','Back to recite mode')}</button>:back;
+ const saveQuizBeforeLeave=()=>{if(view.kind==='quiz'){clearTimeout(draftTimerRef.current);persistQuiz(view,draftsRef.current)}};
+ const back=fromPractice&&examView?<a className="ai-back" href={`/practice/${subject.id}`} onClick={saveQuizBeforeLeave}><ArrowLeft size={16}/>{L("返回训练","Back to practice")}</a>:jumpBack?<div className="ai-back-row"><a className="ai-back" href={jumpBack} onClick={saveQuizBeforeLeave}><ArrowLeft size={16}/>{L("返回上一页","Back")}</a><button type="button" className="ai-back ai-back-sub" onClick={()=>{saveQuizBeforeLeave();setView({kind:'map'})}}>{L("返回关卡","Levels")}</button></div>:<button className="ai-back" onClick={()=>{saveQuizBeforeLeave();setView({kind:'map'})}}><ArrowLeft size={16}/>{L("返回关卡","Back to levels")}</button>,viewBack=(backTo?:{kind:'recite'})=>backTo?<button className="ai-back" onClick={()=>setView(backTo)}><ArrowLeft size={16}/>{L('返回背题模式','Back to recite mode')}</button>:back;
  let body;
  const levelIndex=(id:string)=>levels.findIndex(l=>l.id===id);
  const card=(a:typeof animations[number])=><button key={a.id} className="an-card" onClick={()=>setView({kind:'video',id:a.id})}><span className="an-icon">{a.icon}</span><strong>{a.title}</strong><em>{L(`第 ${levelIndex(a.level)+1} 关 · ${levels[levelIndex(a.level)].title} · ${a.scenes.length} 个分镜`,`Level ${levelIndex(a.level)+1} · ${a.scenes.length} scenes`)}</em></button>;
@@ -221,10 +282,10 @@ export default function JourneyClient({username,subject,interviews}:{username:st
   <section className="ai-card an-wrap"><AnimationPlayer key={a.id} animation={a}/></section>
   <div className="ai-cta"><button className="button primary" disabled={!unlocked(li)} onClick={()=>setView({kind:'learn',level:li})}>{unlocked(li)?L('去这一关','Go to this level'):L('关卡未解锁','Level locked')}<ArrowRight size={16}/></button></div>
   {others.length>0&&<><h2 className="an-group">{L('接着看','Watch next')}</h2><div className="an-list">{others.map(card)}</div></>}</>}
- else if(view.kind==='learn'){const level=levels[view.level],films=animationsFor(level.id),en=enOf(level.id),levelSaved=savedQuizzes[quizSlot('level',level.id)];body=<>{viewBack(view.backTo)}<div className="ai-title"><span className="eyebrow">{L(`第 ${view.level+1} 关 · ${tierOf(view.level).name} · 学习`,`Level ${view.level+1} · ${tierOf(view.level).nameEn} · Learn`)}</span><h1>{en?.title??level.title}{locale==='en'&&!en&&<TitleTip><p>This level’s lesson cards are available in Chinese only for now.</p></TitleTip>}</h1></div>
+ else if(view.kind==='learn'){const level=levels[view.level],films=animationsFor(level.id),en=enOf(level.id),levelSaved=savedQuizzes[quizSlot('level',level.id)];body=<>{viewBack(view.backTo)}<div className="ai-title"><span className="eyebrow">{L(`第 ${view.level+1} 关 · ${tierOf(view.level).name} · 学习`,`Level ${view.level+1} · ${tierOf(view.level).nameEn} · Learn`)}</span><h1>{en?.title??level.title}</h1></div>
   {stackPicker(true)}
   {films.map(a=><button key={a.id} className="ai-card an-teaser" onClick={()=>setView({kind:'video',id:a.id,backTo:{kind:'learn',level:view.level,card:view.card,backTo:view.backTo}})}><span className="an-icon">{a.icon}</span><span><strong>{L('先看动画：','Watch first: ')}{a.title}</strong></span><Clapperboard size={20}/></button>)}
-  <LessonCards key={level.id+':'+(view.card??0)+(en?':en':'')} start={view.card} lessons={en?.lessons??level.lessons} quizCount={level.quiz.length} need={Math.ceil(level.quiz.length*passRate)} onStart={()=>start('level',view.level)} savedProgress={levelSaved?{answered:answeredCount(levelSaved.results),total:levelSaved.items.length}:undefined} onResume={levelSaved?()=>resumeQuiz(levelSaved):undefined} playground={defaultPlayLang?{subjectId:subject.id,subjectName:L(...subject.name),levelId:level.id,levelIndex:view.level,levelTitle:en?.title??level.title,hintLang:defaultPlayLang}:undefined}/>
+  <LessonCards key={level.id+':'+(view.card??0)+(en?':en':'')} start={view.card} lessons={en?.lessons??level.lessons} quizCount={level.quiz.length} need={Math.ceil(level.quiz.length*passRate)} onStart={()=>start('level',view.level)} savedProgress={levelSaved?{answered:answeredCount(levelSaved.results),total:levelSaved.items.length}:undefined} onResume={levelSaved?()=>resumeQuiz(levelSaved):undefined} backHrefBase={`/learn/${subject.id}?level=${encodeURIComponent(level.id)}`} onCardChange={c=>{if(view.kind==='learn'){window.history.replaceState({...window.history.state,aiView:{...view,card:c}},'')}}} playground={defaultPlayLang?{subjectId:subject.id,subjectName:L(...subject.name),levelId:level.id,levelIndex:view.level,levelTitle:en?.title??level.title,hintLang:defaultPlayLang}:undefined}/>
   <LevelInterviews key={level.id} ids={subject.interviewByLevel[level.id]??[]} subject={subject.interviewSubject}/></>}
  else if(view.kind==='exam'){const e=examById(view.id)!,open=view.free||examOpen(e),best=saved.best[e.id],types=[...new Set(e.quiz.map(q=>q.type??'single'))] as AiQuizType[];
   const paper=e.kind!=='training'&&hasPaper(e.id),examSaved=!paper?savedQuizzes[quizSlot('exam',undefined,e.id)]:undefined;
@@ -251,9 +312,8 @@ export default function JourneyClient({username,subject,interviews}:{username:st
   <div className="ai-result-actions"><button className="button secondary" onClick={()=>replaceView({kind:'quiz',mode:view.mode,level:view.level,exam:view.exam,items:view.items,index:view.items.length-1,results:view.results,reviewing:true})}><ArrowLeft size={16}/>{L("返回上一题","Back to last question")}</button>{view.mode==='mistakes'&&<button className="button secondary" onClick={()=>setView({kind:'mistakes'})}><NotebookPen size={16}/>{L("返回错题本","Back to mistake book")}</button>}{ex&&<button className="button secondary" onClick={()=>start('exam',undefined,ex.id)}><RotateCcw size={16}/>{L("再考一次","Retry")}</button>}{view.mode==='level'&&!ok&&<button className="button secondary" onClick={()=>setView({kind:'learn',level:lv!})}><BookOpen size={16}/>{L("回顾学习","Review lesson")}</button>}{view.mode==='level'&&<button className="button secondary" onClick={()=>start('level',lv)}><RotateCcw size={16}/>{L("重新答题","Retry")}</button>}{view.mode==='level'&&ok&&lv!==undefined&&lv<levels.length-1&&<button className="button primary" onClick={()=>setView({kind:'learn',level:lv+1})}>{L("进入下一关","Next level")}<ArrowRight size={16}/></button>}{view.mode!=='level'&&<button className="button primary" onClick={()=>setView({kind:'map'})}>{L("返回关卡","Back to levels")}</button>}</div>
   {animations.length>0&&<button className="an-rest" onClick={()=>setView({kind:'videos'})}><Clapperboard size={16}/>{L('动画课堂','Animations')}</button>}</section>
   <section className="ai-card ai-review"><h2>{L("本轮回顾","Review")}</h2>{view.items.map((it,i)=>{const r=view.results[i],written=it.quiz.type==='short'||it.quiz.type==='code';return <details key={it.id+i}><summary>{r.correct?<Check size={16} className="right"/>:<X size={16} className="wrong"/>}<EnWords text={it.quiz.q}/></summary>{r.given&&!written&&<p>{L("你的答案：","Your answer: ")}<EnWords text={r.given}/></p>}{written?<pre className="ai-review-ref">{answerText(it.quiz,L)}</pre>:<p>{L("正确答案：","Answer: ")}<EnWords text={answerText(it.quiz,L)}/></p>}{it.quiz.say&&!it.quiz.explain.includes(it.quiz.say)&&<p className="ai-say-transcript">{L("听力原句：","Transcript: ")}<strong lang="en"><EnWords text={it.quiz.say}/></strong></p>}<p className="muted"><KeywordText text={it.quiz.explain}/></p></details>})}</section></>}
- else{body=<><a href="/learn" className="ai-back"><ArrowLeft size={16}/>{L("返回学习","Back to Learn")}</a><div className="ai-title"><span className="eyebrow">{subject.eyebrow}</span><h1>{L(...subject.title)}<TitleTip><p>{L(`当前段位：${rankOf(passedLevels)} · 已通关 ${passedLevels} / ${levels.length}`,`Rank: ${rankOf(passedLevels)} · ${passedLevels} / ${levels.length} levels passed`)}</p>{locale==='en'&&<p className="muted">{subject.levelsEn?`Lesson cards are in English for ${Object.keys(subject.levelsEn).length} levels so far (marked EN); the rest are in Chinese.`:'Lesson content is currently available in Chinese only.'}</p>}</TitleTip></h1><Progress value={passedLevels/levels.length*100}/></div>
+ else{body=<><a href={subject.backHref??'/learn'} className="ai-back"><ArrowLeft size={16}/>{subject.backLabel?L(...subject.backLabel):L("返回学习","Back to Learn")}</a><div className="ai-title"><span className="eyebrow">{subject.eyebrow}</span><h1>{L(...subject.title)}</h1><Progress value={passedLevels/levels.length*100}/></div>
   {stackPicker()}
-  {!username&&<p className="visitor-banner">{L("游客模式 · 闯关进度只保存在当前浏览器","Guest mode · progress is saved in this browser only")}</p>}
   <div className="ai-modes">{subject.links?.map(k=><a key={k.href} href={k.href} className="ai-card ai-mode ai-mode-link"><span className="ai-mode-icon">{k.icon}</span><strong>{L(...k.title)}</strong></a>)}<button className="ai-card ai-mode" disabled={!ready} onClick={()=>setView({kind:'mistakes'})}><NotebookPen size={22}/><strong>{L(`错题本（${mistakes.length}）`,`Mistake book (${mistakes.length})`)}</strong></button>{reciteItems.length>0&&<button className="ai-card ai-mode" disabled={!ready} onClick={()=>setView({kind:'recite'})}><BookMarked size={22}/><strong>{L(`背题模式（${reciteItems.length}）`,`Recite mode (${reciteItems.length})`)}</strong></button>}{hasLazy&&<button className="ai-card ai-mode" onClick={openLazy}><Headphones size={22}/><strong>{L('懒人','Lazy')}</strong></button>}{animations.length>0&&<button className="ai-card ai-mode" onClick={()=>setView({kind:'videos'})}><Clapperboard size={22}/><strong>{L(`动画课堂（${animations.length}）`,`Animation class (${animations.length})`)}</strong></button>}</div>
   {savedQuizList.length>0&&<div className="ai-saved-list">{savedQuizList.map(s=>{const doneN=answeredCount(s.results);return <div key={s.slot} className="ai-card ai-saved-row"><span className="ai-saved-meta"><strong>{s.label}</strong><em>{doneN}/{s.items.length}</em></span><div className="ai-saved-actions"><button type="button" className="button primary ai-saved-resume" onClick={()=>resumeQuiz(s)}><Play size={14}/>{L('继续答题','Resume')}</button><button type="button" className="ai-saved-del" onClick={()=>removeQuizSession(quizKey,s.slot)} aria-label={L('删除记录','Delete record')} title={L('删除记录','Delete')}><Trash2 size={14}/></button></div></div>})}</div>}
   <SubjectQuestionSearch questions={[...byId.values()]} sourceName={sourceName} onPractice={list=>startList('random',list)} onOpenSource={openSource}/>
@@ -309,5 +369,5 @@ export default function JourneyClient({username,subject,interviews}:{username:st
   })()}
   </>;}
  return <EnglishSpeakContext.Provider value={subject.id==='english'}><InterviewSource.Provider value={interviewMap}><div className="ai-shell">{header}<main className="ai-main">{body}</main></div>
-  <Dialog open={!!watching} onOpenChange={o=>{if(!o)setWatching(null)}}><DialogContent className="an-dialog"><DialogHeader><DialogTitle>{watching?.title}</DialogTitle><DialogDescription>{watching?.kind==='lazy'?L('懒人：打开语音，跟着故事听下去就好；可以随时暂停、拖动进度或加速。','Lazy mode: turn on the voice and just listen.'):L('根据本阶段的关卡和面试题自动串讲，关卡和面试题越多，动画越长。','Generated from the levels and interview questions it covers.')}</DialogDescription></DialogHeader>{watching&&<AnimationPlayer key={watching.id} animation={watching}/>}</DialogContent></Dialog></InterviewSource.Provider></EnglishSpeakContext.Provider>
+  <Dialog open={!!watching} onOpenChange={o=>{if(!o)setWatching(null)}}><DialogContent className="an-dialog"><DialogHeader><DialogTitle>{watching?.title}</DialogTitle><DialogDescription className="sr-only">{watching?.title}</DialogDescription></DialogHeader>{watching&&<AnimationPlayer key={watching.id} animation={watching}/>}</DialogContent></Dialog></InterviewSource.Provider></EnglishSpeakContext.Provider>
 }

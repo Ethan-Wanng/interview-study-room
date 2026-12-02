@@ -1,4 +1,5 @@
 import { NextResponse } from 'next/server';
+import { BRIDGE_RELEASE } from '@/lib/version';
 
 const BRIDGE_ASSETS: Record<string, string> = {
   'win-x64': 'InterviewStudyBridge-win-x64.exe',
@@ -45,9 +46,13 @@ export async function GET(req: Request) {
     if (!assetName) {
       return NextResponse.json({ error: 'invalid_os', message: '不支持的系统架构' }, { status: 400 });
     }
-    const ghUrl = `https://github.com/Ethan-Wanng/interview-study-room/releases/latest/download/${assetName}`;
+    const taggedUrl = `https://github.com/Ethan-Wanng/interview-study-room/releases/download/bridge-v${BRIDGE_RELEASE.version}/${assetName}`;
+    const latestUrl = `https://github.com/Ethan-Wanng/interview-study-room/releases/latest/download/${assetName}`;
     try {
-      const upstream = await fetchWithTimeout(ghUrl, { redirect: 'follow' }, 25_000);
+      let upstream = await fetchWithTimeout(taggedUrl, { redirect: 'follow' }, 25_000);
+      if (upstream.status === 404) {
+        upstream = await fetchWithTimeout(latestUrl, { redirect: 'follow' }, 25_000);
+      }
       if (upstream.status === 404) {
         return NextResponse.json({ error: 'release_not_ready', message: '安装包正在构建中' }, { status: 404 });
       }
@@ -57,8 +62,9 @@ export async function GET(req: Request) {
       const headers = new Headers({
         'Content-Type': 'application/octet-stream',
         'Content-Disposition': `attachment; filename="${assetName}"`,
-        'Cache-Control': 'public, max-age=300',
+        'Cache-Control': 'no-cache',
         'X-Asset-Filename': assetName,
+        'X-Bridge-Version': BRIDGE_RELEASE.version,
       });
       const len = upstream.headers.get('content-length');
       if (len) headers.set('Content-Length', len);

@@ -59,11 +59,12 @@ import {
  refreshBridgeProvider,
  syncDesktopBridgeToCloudRelay,
  triggerBridgeProtocolWake,
+ wakeAndWaitForBridge,
  type BridgeTransport,
  type LocalProviderInfo,
  type ProbeProvidersOutcome,
 } from '@/lib/local-bridge-client';
-import {BRIDGE_RELEASE,compareSemver} from '@/lib/releases';
+import {BRIDGE_RELEASE,compareSemver} from '@/lib/version';
 import {BRIDGE_INSTALL_CLI_CMD,copyTextToClipboard,LocalBridgeGuideModal} from './local-bridge-guide';
 
 export function LocalBridgeSection({L,hideGuideBtn}:{L:(zh:string,en:string)=>string;hideGuideBtn?:boolean}){
@@ -88,7 +89,7 @@ export function LocalBridgeSection({L,hideGuideBtn}:{L:(zh:string,en:string)=>st
  const [guideOpen,setGuideOpen]=useState(false);
  const mobile=isLikelyMobileBrowser();
  const downloadOs=detectDownloadOs();
- const downloadHref=`/api/bridge-download?os=${downloadOs}`;
+ const downloadHref=`/api/bridge-download?os=${downloadOs}&v=${BRIDGE_RELEASE.version}`;
  const loginPollRef=useRef<ReturnType<typeof setInterval>|null>(null);
 
  useEffect(()=>{
@@ -280,10 +281,15 @@ export function LocalBridgeSection({L,hideGuideBtn}:{L:(zh:string,en:string)=>st
  const onWakeClick=async()=>{
   setActionError('');
   setWaking(true);
-  triggerBridgeProtocolWake({autoOnce:false});
+  const effTarget:BridgeTarget={
+   port:localCfg.port,
+   url:localCfg.url,
+   relayCode:localCfg.relayCode,
+   relayLinked:localCfg.relayLinked,
+  };
   try{
-   for(let i=0;i<5;i++){
-    await new Promise(r=>setTimeout(r,1100));
+   const awake=await wakeAndWaitForBridge(effTarget,4800);
+   if(awake){
     const hit=await runProbe(false,localCfg.provider,true);
     if(hit)return;
    }

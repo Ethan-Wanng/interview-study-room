@@ -360,5 +360,5 @@ console.log("get(b) =", cache.get("b"), "get(c) =", cache.get("c"));`,
 
 export function quizMainFor(questionId:string|undefined,lang:CodeLang):QuizMainHarness|null{
  if(!questionId)return null;
- return QUIZ_HARNESSES[questionId]?.[lang]??null;
+ return QUIZ_HARNESSES[questionId]?.[lang]??(questionId.includes(':')?QUIZ_HARNESSES[questionId.slice(questionId.lastIndexOf(':')+1)]?.[lang]:undefined)??null;
 }
