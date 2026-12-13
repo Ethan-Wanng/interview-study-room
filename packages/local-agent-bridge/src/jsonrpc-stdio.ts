@@ -4,6 +4,31 @@ type PendingRequest = {
  resolve: (value: unknown) => void;
  reject: (err: Error) => void;
  timer?: ReturnType<typeof setTimeout>;
+ idleTimer?: ReturnType<typeof setTimeout>;
+};
+
+function clearPendingTimers(p: PendingRequest): void {
+ if (p.timer) clearTimeout(p.timer);
+ if (p.idleTimer) clearTimeout(p.idleTimer);
+ p.timer = undefined;
+ p.idleTimer = undefined;
+}
+
+export class RpcTimeoutError extends Error {
+ constructor(
+  public readonly kind: 'idle' | 'total',
+  public readonly timeoutMs: number,
+  message: string,
+ ) {
+  super(message);
+  this.name = 'RpcTimeoutError';
+ }
+}
+
+export type TrackedRequest<T> = {
+ promise: Promise<T>;
+ /** Reset the idle timer; call on any upstream activity tied to this request. */
+ touch: () => void;
 };
 
 export type NotificationHandler = (method: string, params: Record<string, unknown>) => void;
@@ -73,7 +98,7 @@ export class JsonRpcStdioClient {
     `子进程已退出 (code=${code ?? 'null'}, signal=${signal ?? 'null'})${this.stderrSummary() ? `: ${this.stderrSummary()}` : ''}`,
    );
    for (const p of this.pending.values()) {
-    if (p.timer) clearTimeout(p.timer);
+    clearPendingTimers(p);
     p.reject(err);
    }
    this.pending.clear();
@@ -87,7 +112,7 @@ export class JsonRpcStdioClient {
   child.on('error', err => {
    this.closed = true;
    for (const p of this.pending.values()) {
-    if (p.timer) clearTimeout(p.timer);
+    clearPendingTimers(p);
     p.reject(err);
    }
    this.pending.clear();
@@ -194,6 +219,67 @@ export class JsonRpcStdioClient {
   });
  }
 
+ /**
+  * Long-running request with an idle timeout (reset via touch) plus a hard total cap.
+  * Either limit <= 0 disables it.
+  */
+ requestTracked<T = unknown>(
+  method: string,
+  params: unknown,
+  opts: { idleTimeoutMs: number; totalTimeoutMs: number },
+ ): TrackedRequest<T> {
+  if (this.isClosed()) {
+   return { promise: Promise.reject(new Error(`无法发送 ${method}：子进程已退出`)), touch: () => {} };
+  }
+  const id = this.nextId++;
+  const idleMs = opts.idleTimeoutMs > 0 ? opts.idleTimeoutMs : 0;
+  const totalMs = opts.totalTimeoutMs > 0 ? opts.totalTimeoutMs : 0;
+  let entry: PendingRequest | undefined;
+
+  const fail = (kind: 'idle' | 'total', ms: number) => {
+   const p = this.pending.get(id);
+   if (!p) return;
+   this.pending.delete(id);
+   clearPendingTimers(p);
+   const sec = Math.round(ms / 1000);
+   p.reject(
+    new RpcTimeoutError(
+     kind,
+     ms,
+     kind === 'idle' ? `RPC ${method} 连续 ${sec}s 无输出` : `RPC ${method} 超过总时长上限 (${sec}s)`,
+    ),
+   );
+  };
+
+  const promise = new Promise<T>((resolve, reject) => {
+   const p: PendingRequest = { resolve: value => resolve(value as T), reject };
+   if (totalMs) p.timer = setTimeout(() => fail('total', totalMs), totalMs);
+   if (idleMs) p.idleTimer = setTimeout(() => fail('idle', idleMs), idleMs);
+   entry = p;
+   this.pending.set(id, p);
+   try {
+    this.writeJson({
+     jsonrpc: '2.0',
+     id,
+     method,
+     ...(params !== undefined ? { params } : {}),
+    });
+   } catch (err) {
+    clearPendingTimers(p);
+    this.pending.delete(id);
+    reject(err instanceof Error ? err : new Error(String(err)));
+   }
+  });
+
+  const touch = () => {
+   if (!idleMs || !entry || this.pending.get(id) !== entry) return;
+   if (entry.idleTimer) clearTimeout(entry.idleTimer);
+   entry.idleTimer = setTimeout(() => fail('idle', idleMs), idleMs);
+  };
+
+  return { promise, touch };
+ }
+
  private handleStdoutLine(rawLine: string): void {
   const trimmed = rawLine.trim();
   if (!trimmed) return;
@@ -216,7 +302,7 @@ export class JsonRpcStdioClient {
    const pending = this.pending.get(numericId);
    if (!pending) return;
    this.pending.delete(numericId);
-   if (pending.timer) clearTimeout(pending.timer);
+   clearPendingTimers(pending);
    if (msg.error && typeof msg.error === 'object') {
     const eo = msg.error as Record<string, unknown>;
     pending.reject(

@@ -209,6 +209,29 @@ rl.on('line', line => {
    return;
   }
 
+  if (textContent.includes('[TRIGGER_SLOW_STREAM]')) {
+   // Keeps streaming past the idle window; must not be killed by the idle timer
+   let n = 0;
+   const timer = setInterval(() => {
+    n++;
+    send({
+     jsonrpc: '2.0',
+     method: 'session/update',
+     params: { sessionId: sid, update: { sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: 'x' } } },
+    });
+    if (n >= 8) {
+     clearInterval(timer);
+     send({ jsonrpc: '2.0', id: msg.id, result: { stopReason: 'end_turn' } });
+    }
+   }, 60);
+   return;
+  }
+
+  if (textContent.includes('[TRIGGER_STALL]')) {
+   // Never answers; the client should idle-timeout, cancel, and recycle the worker
+   return;
+  }
+
   if (textContent.includes('[TRIGGER_ABORT]')) {
    send({
     jsonrpc: '2.0',

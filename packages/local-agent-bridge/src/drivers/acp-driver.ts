@@ -1,4 +1,4 @@
-import { JsonRpcError, JsonRpcStdioClient } from '../jsonrpc-stdio.js';
+import { JsonRpcError, JsonRpcStdioClient, RpcTimeoutError } from '../jsonrpc-stdio.js';
 import {
  ensureEmptySandboxDir,
  killChildProcess,
@@ -199,6 +199,16 @@ function formatMessagesForPrompt(
  return blocks;
 }
 
+const DEFAULT_PROMPT_IDLE_TIMEOUT_MS = 180_000;
+const DEFAULT_PROMPT_TOTAL_TIMEOUT_MS = 1_200_000;
+
+function readTimeoutEnv(key: string, fallback: number): number {
+ const raw = process.env[key]?.trim();
+ if (!raw) return fallback;
+ const n = Number(raw);
+ return Number.isFinite(n) && n >= 0 ? Math.floor(n) : fallback;
+}
+
 export class AcpStdioDriver implements LocalAgentDriver {
  readonly id: LocalProviderId;
  readonly name: string;
@@ -212,6 +222,7 @@ export class AcpStdioDriver implements LocalAgentDriver {
  private cachedVersion: string | undefined;
  private sessionListeners = new Map<string, (update: Record<string, unknown>) => void>();
  private webSearchSessions = new Set<string>();
+ private sessionActivity = new Map<string, () => void>();
  private turnLock: Promise<void> = Promise.resolve();
 
  constructor(private readonly cfg: AcpDriverConfig) {
@@ -262,6 +273,8 @@ export class AcpStdioDriver implements LocalAgentDriver {
    // Strict read-only sandbox: deny all local fs/terminal/write requests;
    // only permit read-only web search when the caller explicitly enabled allowWebSearch for this session.
    rpc.setServerRequestHandler((method, params) => {
+    const reqSid = typeof params?.sessionId === 'string' ? params.sessionId : '';
+    if (reqSid) this.sessionActivity.get(reqSid)?.();
     if (method === 'session/request_permission') {
      const sid = typeof params?.sessionId === 'string' ? params.sessionId : '';
      if (sid && this.webSearchSessions.has(sid)) {
@@ -291,6 +304,7 @@ export class AcpStdioDriver implements LocalAgentDriver {
     if (method !== 'session/update') return;
     const sid = typeof params.sessionId === 'string' ? params.sessionId : '';
     if (!sid) return;
+    this.sessionActivity.get(sid)?.();
     const listener = this.sessionListeners.get(sid);
     if (listener && params.update && typeof params.update === 'object') {
      listener(params.update as Record<string, unknown>);
@@ -582,11 +596,33 @@ export class AcpStdioDriver implements LocalAgentDriver {
    }
    try {
     const promptBlocks = formatMessagesForPrompt(input.system, input.messages, input.jsonMode, input.allowWebSearch);
-    const promptPromise = rpc.request('session/prompt', { sessionId, prompt: promptBlocks }, 240_000);
-    await Promise.race([promptPromise, abortPromise]);
+    const tracked = rpc.requestTracked(
+     'session/prompt',
+     { sessionId, prompt: promptBlocks },
+     {
+      idleTimeoutMs: readTimeoutEnv('ACP_PROMPT_IDLE_TIMEOUT_MS', DEFAULT_PROMPT_IDLE_TIMEOUT_MS),
+      totalTimeoutMs: readTimeoutEnv('ACP_PROMPT_TOTAL_TIMEOUT_MS', DEFAULT_PROMPT_TOTAL_TIMEOUT_MS),
+     },
+    );
+    this.sessionActivity.set(sessionId, tracked.touch);
+    await Promise.race([tracked.promise, abortPromise]);
    } catch (err) {
     if (input.signal.aborted || (err instanceof BridgeError && err.code === 'aborted')) {
      throw new BridgeError('aborted', '已取消');
+    }
+    if (err instanceof RpcTimeoutError) {
+     // Stop the upstream turn and recycle the worker so a zombie generation cannot starve later turns
+     rpc.notify('session/cancel', { sessionId });
+     if (this.rpc === rpc) {
+      await this.dispose();
+     }
+     const sec = Math.round(err.timeoutMs / 1000);
+     throw new BridgeError(
+      'upstream_error',
+      err.kind === 'idle'
+       ? `${this.name} 连续 ${sec}s 无输出，已取消本次请求，请重试`
+       : `${this.name} 单次生成超过 ${Math.round(sec / 60)} 分钟上限，已取消本次请求，请重试或换更快的模型`,
+     );
     }
     const rawMsg = err instanceof Error ? err.message : String(err);
     if (isAuthLikeMessage(rawMsg)) {
@@ -596,6 +632,7 @@ export class AcpStdioDriver implements LocalAgentDriver {
    } finally {
     input.signal.removeEventListener('abort', onAbort);
     this.sessionListeners.delete(sessionId);
+    this.sessionActivity.delete(sessionId);
     this.webSearchSessions.delete(sessionId);
    }
   };
@@ -612,6 +649,7 @@ export class AcpStdioDriver implements LocalAgentDriver {
   this.rpc = null;
   this.discovery = null;
   this.sessionListeners.clear();
+  this.sessionActivity.clear();
   if (child) {
    killChildProcess(child);
   }

@@ -125,6 +125,56 @@ test('ACP driver handles Antigravity models, permission denial, images, jsonMode
  }
 });
 
+test('ACP driver uses an activity-based idle timeout and recycles the worker on stall', async () => {
+ const prevAgy = process.env.ANTIGRAVITY_BIN;
+ const prevMode = process.env.MOCK_ACP_MODE;
+ const prevIdle = process.env.ACP_PROMPT_IDLE_TIMEOUT_MS;
+ const prevTotal = process.env.ACP_PROMPT_TOTAL_TIMEOUT_MS;
+ process.env.ANTIGRAVITY_BIN = MOCK_ACP;
+ process.env.MOCK_ACP_MODE = 'antigravity';
+ process.env.ACP_PROMPT_IDLE_TIMEOUT_MS = '200';
+ process.env.ACP_PROMPT_TOTAL_TIMEOUT_MS = '10000';
+
+ const agy = createAntigravityDriver();
+ const turn = (content, onDelta = () => {}) =>
+  agy.streamTurn({
+   system: 'test',
+   messages: [{ role: 'user', content }],
+   signal: new AbortController().signal,
+   onModel: () => {},
+   onThink: () => {},
+   onDelta,
+  });
+ try {
+  // 8 chunks x 60ms = ~480ms total, longer than the 200ms idle window
+  let out = '';
+  await turn('[TRIGGER_SLOW_STREAM]', d => {
+   out += d;
+  });
+  assert.equal(out, 'xxxxxxxx');
+
+  await assert.rejects(turn('[TRIGGER_STALL]'), err => err.code === 'upstream_error' && /无输出/.test(err.message));
+
+  // Worker recycled: the next turn must still succeed
+  let after = '';
+  await turn('Hi', d => {
+   after += d;
+  });
+  assert.equal(JSON.parse(after).ok, true);
+ } finally {
+  await agy.dispose();
+  for (const [k, v] of [
+   ['ANTIGRAVITY_BIN', prevAgy],
+   ['MOCK_ACP_MODE', prevMode],
+   ['ACP_PROMPT_IDLE_TIMEOUT_MS', prevIdle],
+   ['ACP_PROMPT_TOTAL_TIMEOUT_MS', prevTotal],
+  ]) {
+   if (v === undefined) delete process.env[k];
+   else process.env[k] = v;
+  }
+ }
+});
+
 test('ACP driver supports WorkBuddy configOptions, fallback default model, and auth_required detection', async () => {
  const prevWb = process.env.WORKBUDDY_BIN;
  const prevMode = process.env.MOCK_ACP_MODE;
