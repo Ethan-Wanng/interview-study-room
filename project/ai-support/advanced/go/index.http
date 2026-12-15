@@ -1,0 +1,163 @@
+# 智能 AI 客服实战（14 关全接口一键调试集合）
+# 使用方式：
+# 1. 先在终端启动后端服务（监听 http://localhost:8080）
+# 2. PyCharm / IntelliJ / GoLand / WebStorm：直接点击任意请求左侧绿色 ▶ 按钮运行
+# 3. VS Code：安装 REST Client 插件后点击请求上方 Send Request 运行
+
+### 第 2 关：健康探活
+GET http://localhost:8080/api/health
+
+### 第 2 关：获取支持的 AI 厂商与默认模型
+GET http://localhost:8080/api/providers
+
+### 第 2 & 4 关：客服对话接口（支持多轮 session_id 与动态 api_key）
+POST http://localhost:8080/api/support/chat
+Content-Type: application/json
+
+{
+  "session_id": "s-1001",
+  "message": "我的订单是 ORD-1001，帮我记一下",
+  "provider": "deepseek",
+  "model": "deepseek-chat",
+  "api_key": ""
+}
+
+### 第 3 关：未知 API 统一 404 JSON 与 X-Request-Id 追踪验证
+GET http://localhost:8080/api/unknown-endpoint
+X-Request-Id: req-demo-404
+
+### 第 4 关：SSE 流式打字机对话
+POST http://localhost:8080/api/support/stream
+Content-Type: application/json
+
+{
+  "session_id": "s-1001",
+  "message": "刚才那个订单发什么快递？",
+  "provider": "deepseek",
+  "model": "deepseek-chat",
+  "api_key": ""
+}
+
+### 第 4 关：查询指定会话历史消息
+GET http://localhost:8080/api/support/sessions/s-1001
+
+### 第 4 关：清空指定会话记忆
+DELETE http://localhost:8080/api/support/sessions/s-1001
+
+### 第 5 关：查看商城知识库文档列表
+GET http://localhost:8080/api/support/kb
+
+### 第 5 关：知识库 RAG 来源引用问答
+POST http://localhost:8080/api/support/rag
+Content-Type: application/json
+
+{
+  "question": "买完耳机怎么开发票报销？"
+}
+
+### 第 6 关：双通道混合召回与 RRF 重排检索
+POST http://localhost:8080/api/support/hybrid-search
+Content-Type: application/json
+
+{
+  "query": "耳机左耳没声音怎么处理",
+  "min_score": 0.3
+}
+
+### 第 7 关：保存用户专属模型、API Key 与每日限额（BYOK）
+POST http://localhost:8080/api/support/user-config
+Content-Type: application/json
+
+{
+  "is_guest": false,
+  "user_id": "alice",
+  "provider": "deepseek",
+  "api_key": "",
+  "daily_limit": 50
+}
+
+### 第 7 关：订单查询与 7 天无理由退货工具 Agent
+POST http://localhost:8080/api/support/agent
+Content-Type: application/json
+
+{
+  "user_id": "alice",
+  "message": "我要把 ORD-1002 退货"
+}
+
+### 第 8 关：多意图与愤怒情绪分流路由
+POST http://localhost:8080/api/support/route
+Content-Type: application/json
+
+{
+  "message": "太差劲了，我要打 12315 投诉你们！"
+}
+
+### 第 9 关：多步换货有限状态机推进（幂等工单）
+POST http://localhost:8080/api/support/workflow
+Content-Type: application/json
+
+{
+  "session_id": "wf-1001",
+  "message": "我的订单 ORD-1002 左耳杂音严重，帮我换货"
+}
+
+### 第 9 关：查询换货状态机当前进度
+GET http://localhost:8080/api/support/workflow/wf-1001
+
+### 第 10 关：多模态破损图片分级定损理赔
+POST http://localhost:8080/api/support/vision-claim
+Content-Type: application/json
+
+{
+  "order_id": "ORD-1002",
+  "image_url": "https://cdn.example.com/earphone-crack.jpg",
+  "description": "外壳严重碎裂无法开机"
+}
+
+### 第 11 关：PII 手机号脱敏与人工坐席交接副驾驶
+POST http://localhost:8080/api/support/copilot/handoff
+Content-Type: application/json
+
+{
+  "messages": [
+    { "role": "user", "content": "我的订单 ORD-1002 坏了，电话 13812345678，快联系我！" },
+    { "role": "assistant", "content": "正在为您转接高级人工专员。" }
+  ]
+}
+
+### 第 12 关：查看黄金回归评测集用例
+GET http://localhost:8080/api/support/eval/cases
+
+### 第 12 关：运行上线质量与安全红线门禁评测
+POST http://localhost:8080/api/support/eval
+Content-Type: application/json
+
+{
+  "use_default": true
+}
+
+### 第 13 关：归一化公共缓存与主备模型自动降级问答
+POST http://localhost:8080/api/support/smart-chat
+Content-Type: application/json
+
+{
+  "message": "商城支持几天无理由退货？",
+  "primary_provider": "deepseek",
+  "simulate_primary_down": false
+}
+
+### 第 13 关：查看语义缓存命中统计
+GET http://localhost:8080/api/support/cache-stats
+
+### 第 14 关：拉取服务健康与转人工监控指标
+GET http://localhost:8080/api/support/metrics
+
+### 第 14 关：全链路 X-Trace-Id 追踪与延迟统计问答
+POST http://localhost:8080/api/support/trace-chat
+Content-Type: application/json
+X-Trace-Id: trace-demo-001
+
+{
+  "message": "买完耳机怎么开发票报销？"
+}

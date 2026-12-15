@@ -1,0 +1,15 @@
+name: AI Support CI
+on: [push, pull_request]
+jobs:
+  verify:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+      - run: npm install
+      - run: |
+          node app.js &
+          for i in $(seq 1 20); do curl -sf http://localhost:8080/api/health && break; sleep 1; done
+          python3 checks/check_all.py
