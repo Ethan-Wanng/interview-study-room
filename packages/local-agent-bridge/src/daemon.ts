@@ -169,14 +169,14 @@ export function syncRuntimeToHome(configDir?: string): LaunchSpec {
   return { bin: process.execPath, baseArgs: [targetCli], appDir };
 }
 
-function escapeVbs(s: string): string {
-  return s.replace(/"/g, '""');
-}
-
 function getWindowsStartupVbsPath(): string | null {
   const appData = process.env.APPDATA?.trim();
   if (!appData) return null;
   return path.join(appData, 'Microsoft', 'Windows', 'Start Menu', 'Programs', 'Startup', 'InterviewStudyBridge.vbs');
+}
+
+function quoteWinArg(a: string): string {
+  return /[\s"]/g.test(a) ? `"${a.replace(/"/g, '\\"')}"` : a;
 }
 
 function registerOsIntegration(spec: LaunchSpec, port: number, configDir?: string): void {
@@ -184,29 +184,34 @@ function registerOsIntegration(spec: LaunchSpec, port: number, configDir?: strin
   const fullArgs = [...spec.baseArgs, '--daemon', '--port', String(port)];
 
   if (process.platform === 'win32') {
-    const cmdLine = [`"${spec.bin}"`, ...fullArgs.map(a => (/\s/.test(a) ? `"${a}"` : a))].join(' ');
-    const vbsBody = [
-      'Set shell = CreateObject("WScript.Shell")',
-      `shell.Run "${escapeVbs(cmdLine)}", 0, False`,
-      '',
-    ].join('\r\n');
-
-    const wakeupVbs = path.join(dir, 'wakeup.vbs');
-    fs.writeFileSync(wakeupVbs, vbsBody, 'utf8');
-
+    // Clean up legacy VBS wrappers (Windows 11 24H2+ / AV policies often block wscript.exe silently)
+    const legacyWakeVbs = path.join(dir, 'wakeup.vbs');
+    if (fs.existsSync(legacyWakeVbs)) {
+      try {
+        fs.rmSync(legacyWakeVbs, { force: true });
+      } catch {}
+    }
     const startupVbs = getWindowsStartupVbsPath();
-    if (startupVbs) {
-      fs.mkdirSync(path.dirname(startupVbs), { recursive: true });
-      fs.writeFileSync(startupVbs, vbsBody, 'utf8');
+    if (startupVbs && fs.existsSync(startupVbs)) {
+      try {
+        fs.rmSync(startupVbs, { force: true });
+      } catch {}
     }
 
-    const wscript = path.join(process.env.SystemRoot || 'C:\\Windows', 'System32', 'wscript.exe');
     const reg = path.join(process.env.SystemRoot || 'C:\\Windows', 'System32', 'reg.exe');
+    const protoCmd = [quoteWinArg(spec.bin), ...spec.baseArgs.map(quoteWinArg), '--protocol-launch', '"%1"', '--port', String(port)].join(' ');
+    const autoStartCmd = [quoteWinArg(spec.bin), ...spec.baseArgs.map(quoteWinArg), '--protocol-launch', '--port', String(port)].join(' ');
+
     execFileSync(reg, ['add', 'HKCU\\Software\\Classes\\interview-bridge', '/ve', '/t', 'REG_SZ', '/d', 'URL:Interview Study Bridge', '/f'], { windowsHide: true, stdio: 'ignore' });
     execFileSync(reg, ['add', 'HKCU\\Software\\Classes\\interview-bridge', '/v', 'URL Protocol', '/t', 'REG_SZ', '/d', '', '/f'], { windowsHide: true, stdio: 'ignore' });
     execFileSync(
       reg,
-      ['add', 'HKCU\\Software\\Classes\\interview-bridge\\shell\\open\\command', '/ve', '/t', 'REG_SZ', '/d', `"${wscript}" //B "${wakeupVbs}" "%1"`, '/f'],
+      ['add', 'HKCU\\Software\\Classes\\interview-bridge\\shell\\open\\command', '/ve', '/t', 'REG_SZ', '/d', protoCmd, '/f'],
+      { windowsHide: true, stdio: 'ignore' },
+    );
+    execFileSync(
+      reg,
+      ['add', 'HKCU\\Software\\Microsoft\\Windows\\CurrentVersion\\Run', '/v', 'InterviewStudyBridge', '/t', 'REG_SZ', '/d', autoStartCmd, '/f'],
       { windowsHide: true, stdio: 'ignore' },
     );
     return;
@@ -243,6 +248,42 @@ function registerOsIntegration(spec: LaunchSpec, port: number, configDir?: strin
     } catch {}
     try {
       execFileSync('launchctl', ['load', '-w', plistPath], { stdio: 'ignore' });
+    } catch {}
+
+    // Register interview-bridge:// URL scheme via lightweight .app bundle + LaunchServices
+    const appBundle = path.join(dir, 'InterviewStudyBridge.app');
+    const macOsDir = path.join(appBundle, 'Contents', 'MacOS');
+    fs.mkdirSync(macOsDir, { recursive: true });
+    const infoPlist = [
+      '<?xml version="1.0" encoding="UTF-8"?>',
+      '<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">',
+      '<plist version="1.0">',
+      '<dict>',
+      '  <key>CFBundleIdentifier</key><string>org.dpdns.exhan.interview-study-bridge</string>',
+      '  <key>CFBundleName</key><string>InterviewStudyBridge</string>',
+      '  <key>CFBundleExecutable</key><string>launch</string>',
+      '  <key>LSUIElement</key><true/>',
+      '  <key>CFBundleURLTypes</key>',
+      '  <array><dict>',
+      '    <key>CFBundleURLName</key><string>Interview Study Bridge Protocol</string>',
+      '    <key>CFBundleURLSchemes</key><array><string>interview-bridge</string></array>',
+      '  </dict></array>',
+      '</dict>',
+      '</plist>',
+      '',
+    ].join('\n');
+    fs.writeFileSync(path.join(appBundle, 'Contents', 'Info.plist'), infoPlist, 'utf8');
+    const shQuote = (s: string) => `'${s.replace(/'/g, `'\\''`)}'`;
+    const launchScript = `#!/bin/sh\nexec ${[spec.bin, ...spec.baseArgs, '--protocol-launch', '--port', String(port)].map(shQuote).join(' ')}\n`;
+    const launchPath = path.join(macOsDir, 'launch');
+    fs.writeFileSync(launchPath, launchScript, { encoding: 'utf8', mode: 0o755 });
+    try {
+      fs.chmodSync(launchPath, 0o755);
+      execFileSync(
+        '/System/Library/Frameworks/CoreServices.framework/Frameworks/LaunchServices.framework/Support/lsregister',
+        ['-f', appBundle],
+        { stdio: 'ignore' },
+      );
     } catch {}
     return;
   }
@@ -406,7 +447,16 @@ export function uninstallBridgeService(configDir?: string): { removed: boolean }
     try {
       execFileSync(reg, ['delete', 'HKCU\\Software\\Classes\\interview-bridge', '/f'], { windowsHide: true, stdio: 'ignore' });
     } catch {}
+    try {
+      execFileSync(reg, ['delete', 'HKCU\\Software\\Microsoft\\Windows\\CurrentVersion\\Run', '/v', 'InterviewStudyBridge', '/f'], { windowsHide: true, stdio: 'ignore' });
+    } catch {}
   } else if (process.platform === 'darwin') {
+    const appBundle = path.join(dir, 'InterviewStudyBridge.app');
+    if (fs.existsSync(appBundle)) {
+      try {
+        fs.rmSync(appBundle, { recursive: true, force: true });
+      } catch {}
+    }
     const plistPath = path.join(os.homedir(), 'Library', 'LaunchAgents', 'org.dpdns.exhan.interview-study-bridge.plist');
     if (fs.existsSync(plistPath)) {
       try {

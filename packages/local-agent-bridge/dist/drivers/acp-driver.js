@@ -1,5 +1,5 @@
 import { JsonRpcError, JsonRpcStdioClient, RpcTimeoutError } from '../jsonrpc-stdio.js';
-import { ensureEmptySandboxDir, killChildProcess, probeCommandVersion, resolveSafeCommand, spawnSafeProcess, } from '../sandbox.js';
+import { ensureEmptySandboxDir, killChildProcess, probeCommandVersion, resolveEffectiveProxy, resolveSafeCommand, spawnSafeProcess, } from '../sandbox.js';
 import { BRIDGE_VERSION } from '../config.js';
 import { BridgeError, } from './types.js';
 const AUTH_ERR_RE = /auth|login|unauth|credential|not\s*logged|sign[\s-]*in|forbidden|token\s*(?:expired|missing|invalid)|未登录|未授权|鉴权/i;
@@ -177,6 +177,7 @@ export class AcpStdioDriver {
     sandboxDir;
     binaryPath;
     cachedVersion;
+    activeProxyFingerprint = '';
     sessionListeners = new Map();
     webSearchSessions = new Set();
     sessionActivity = new Map();
@@ -195,7 +196,8 @@ export class AcpStdioDriver {
         return this.cfg.defaultBin;
     }
     async ensureConnected() {
-        if (this.rpc && !this.rpc.isClosed() && this.discovery && this.sandboxDir) {
+        const curProxyFp = resolveEffectiveProxy(this.cfg.configDir).fingerprint;
+        if (this.rpc && !this.rpc.isClosed() && this.discovery && this.sandboxDir && this.activeProxyFingerprint === curProxyFp) {
             return { rpc: this.rpc, discovery: this.discovery, sandboxDir: this.sandboxDir };
         }
         if (this.connectingPromise) {
@@ -210,14 +212,22 @@ export class AcpStdioDriver {
             const sandboxDir = ensureEmptySandboxDir(undefined, this.id);
             this.sandboxDir = sandboxDir;
             const binName = this.resolveBin();
-            const resolved = resolveSafeCommand(binName, this.cfg.spawnArgs);
+            const resolved = resolveSafeCommand(binName, this.cfg.spawnArgs, this.cfg.configDir);
             if (!resolved) {
                 throw new BridgeError('missing_binary', `未检测到 ${this.name} CLI（${this.cfg.installHint}）`);
             }
             this.binaryPath = resolved.displayPath;
-            const ver = await probeCommandVersion(binName, sandboxDir, 4500);
-            this.cachedVersion = ver?.version;
-            const child = spawnSafeProcess(resolved, sandboxDir);
+            const verPromise = this.cachedVersion
+                ? Promise.resolve(null)
+                : probeCommandVersion(binName, sandboxDir, 3000)
+                    .then(ver => {
+                    if (ver?.version)
+                        this.cachedVersion = ver.version;
+                    return ver;
+                })
+                    .catch(() => null);
+            this.activeProxyFingerprint = resolveEffectiveProxy(this.cfg.configDir).fingerprint;
+            const child = spawnSafeProcess(resolved, sandboxDir, undefined, this.cfg.configDir);
             const rpc = new JsonRpcStdioClient(child);
             this.child = child;
             this.rpc = rpc;
@@ -277,35 +287,32 @@ export class AcpStdioDriver {
                     cwd: sandboxDir,
                     mcpServers: [],
                 }, 20_000));
+                await verPromise;
+                // Fast time-bounded per-model thinking discovery (capped at 2s total so detectAll never stalls on slow CLIs).
                 const disc = extractAcpModels(probeSession, this.cfg.fallbackModelLabel);
-                const probeSessionId = typeof probeSession?.sessionId === 'string' ? probeSession.sessionId : '';
-                if (probeSessionId && disc.mode === 'configOptions' && disc.models.length > 1) {
-                    const modelConfigId = disc.configId || 'model';
-                    let switchedAny = false;
+                const probeSid = typeof probeSession.sessionId === 'string' ? probeSession.sessionId : '';
+                if (disc.mode === 'configOptions' && disc.configId && probeSid && disc.models.length > 1) {
+                    const deadline = Date.now() + 2_000;
                     for (const m of disc.models) {
                         if (m.id === disc.defaultModel)
                             continue;
+                        const remain = deadline - Date.now();
+                        if (remain < 250)
+                            break;
                         try {
-                            const setRes = (await rpc.request('session/set_config_option', { sessionId: probeSessionId, configId: modelConfigId, value: m.id }, 5_000));
-                            switchedAny = true;
-                            if (setRes && typeof setRes === 'object' && Array.isArray(setRes.configOptions)) {
-                                const perModelThinking = extractAcpThinkingConfig(setRes);
-                                m.thinkingLevels = perModelThinking.levels;
-                                if (perModelThinking.defaultLevel) {
-                                    m.defaultThinkingLevel = perModelThinking.defaultLevel;
-                                }
-                                else {
-                                    delete m.defaultThinkingLevel;
-                                }
+                            const switched = (await rpc.request('session/set_config_option', { sessionId: probeSid, configId: disc.configId, value: m.id }, Math.min(800, remain)));
+                            const thought = extractAcpThinkingConfig(switched);
+                            m.thinkingLevels = thought.levels;
+                            if (thought.defaultLevel) {
+                                m.defaultThinkingLevel = thought.defaultLevel;
+                            }
+                            else {
+                                delete m.defaultThinkingLevel;
                             }
                         }
-                        catch { }
-                    }
-                    if (switchedAny && disc.defaultModel) {
-                        try {
-                            await rpc.request('session/set_config_option', { sessionId: probeSessionId, configId: modelConfigId, value: disc.defaultModel }, 5_000);
+                        catch {
+                            // Keep session default levels on slow/unsupported switch
                         }
-                        catch { }
                     }
                 }
                 this.discovery = disc;
@@ -397,11 +404,33 @@ export class AcpStdioDriver {
             if (input.signal.aborted) {
                 throw new BridgeError('aborted', '已取消');
             }
-            const { rpc, discovery, sandboxDir } = await this.ensureConnected();
+            const hadExistingRpc = Boolean(this.rpc && !this.rpc.isClosed() && this.discovery);
+            let conn = await this.ensureConnected();
             if (input.signal.aborted) {
                 throw new BridgeError('aborted', '已取消');
             }
-            const newRes = (await rpc.request('session/new', { cwd: sandboxDir, mcpServers: [] }, 20_000));
+            let newRes;
+            try {
+                newRes = (await conn.rpc.request('session/new', { cwd: conn.sandboxDir, mcpServers: [] }, 20_000));
+            }
+            catch (sessErr) {
+                const rawMsg = sessErr instanceof Error ? sessErr.message : String(sessErr);
+                if (hadExistingRpc &&
+                    !input.signal.aborted &&
+                    !isAuthLikeMessage(rawMsg) &&
+                    !(sessErr instanceof JsonRpcError && Math.abs(sessErr.code) === 401)) {
+                    // Self-heal zombie ACP child (e.g. after sleep or proxy toggle) by respawning once
+                    await this.dispose();
+                    conn = await this.ensureConnected();
+                    if (input.signal.aborted)
+                        throw new BridgeError('aborted', '已取消');
+                    newRes = (await conn.rpc.request('session/new', { cwd: conn.sandboxDir, mcpServers: [] }, 20_000));
+                }
+                else {
+                    throw sessErr;
+                }
+            }
+            const { rpc, discovery } = conn;
             const sessionId = typeof newRes?.sessionId === 'string' ? newRes.sessionId : '';
             if (!sessionId) {
                 throw new BridgeError('upstream_error', `${this.name} 未返回 sessionId`);
@@ -576,7 +605,7 @@ export class AcpStdioDriver {
         }
     }
 }
-export function createAntigravityDriver() {
+export function createAntigravityDriver(configDir) {
     return new AcpStdioDriver({
         id: 'antigravity',
         name: 'Google Antigravity',
@@ -586,9 +615,10 @@ export function createAntigravityDriver() {
         installHint: 'agy',
         loginHint: 'agy acp --login',
         fallbackModelLabel: 'Antigravity 默认模型',
+        configDir,
     });
 }
-export function createWorkBuddyDriver() {
+export function createWorkBuddyDriver(configDir) {
     return new AcpStdioDriver({
         id: 'workbuddy',
         name: 'WorkBuddy / CodeBuddy',
@@ -598,5 +628,6 @@ export function createWorkBuddyDriver() {
         installHint: 'npm i -g @tencent-ai/codebuddy-code',
         loginHint: 'codebuddy login',
         fallbackModelLabel: 'WorkBuddy 默认模型',
+        configDir,
     });
 }

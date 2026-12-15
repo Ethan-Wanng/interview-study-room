@@ -5,6 +5,7 @@ import {
  ensureEmptySandboxDir,
  killChildProcess,
  probeCommandVersion,
+ resolveEffectiveProxy,
  resolveSafeCommand,
  spawnSafeProcess,
 } from '../sandbox.js';
@@ -189,8 +190,11 @@ export class CodexAppServerDriver implements LocalAgentDriver {
  private sandboxDir: string | undefined;
  private binaryPath: string | undefined;
  private cachedVersion: string | undefined;
+ private activeProxyFingerprint = '';
  private turnListeners = new Set<CodexTurnListener>();
  private turnLock: Promise<void> = Promise.resolve();
+
+ constructor(private readonly configDir?: string) {}
 
  private resolveBin(): string {
   return process.env.CODEX_BIN?.trim() || 'codex';
@@ -213,7 +217,8 @@ export class CodexAppServerDriver implements LocalAgentDriver {
  }
 
  private async ensureConnected(): Promise<{ rpc: JsonRpcStdioClient; discovery: CodexDiscovery; sandboxDir: string }> {
-  if (this.rpc && !this.rpc.isClosed() && this.discovery && this.sandboxDir) {
+  const curProxyFp = resolveEffectiveProxy(this.configDir).fingerprint;
+  if (this.rpc && !this.rpc.isClosed() && this.discovery && this.sandboxDir && this.activeProxyFingerprint === curProxyFp) {
    return { rpc: this.rpc, discovery: this.discovery, sandboxDir: this.sandboxDir };
   }
 
@@ -230,7 +235,7 @@ export class CodexAppServerDriver implements LocalAgentDriver {
    const sandboxDir = ensureEmptySandboxDir(undefined, 'codex');
    this.sandboxDir = sandboxDir;
    const binName = this.resolveBin();
-   const resolved = resolveSafeCommand(binName, ['app-server']);
+   const resolved = resolveSafeCommand(binName, ['app-server'], this.configDir);
    if (!resolved) {
     throw new BridgeError('missing_binary', '未检测到 OpenAI Codex CLI（npm i -g @openai/codex）');
    }
@@ -245,7 +250,8 @@ export class CodexAppServerDriver implements LocalAgentDriver {
        })
        .catch(() => null);
 
-   const child = spawnSafeProcess(resolved, sandboxDir);
+   this.activeProxyFingerprint = resolveEffectiveProxy(this.configDir).fingerprint;
+   const child = spawnSafeProcess(resolved, sandboxDir, undefined, this.configDir);
    const rpc = new JsonRpcStdioClient(child);
    this.child = child;
    this.rpc = rpc;

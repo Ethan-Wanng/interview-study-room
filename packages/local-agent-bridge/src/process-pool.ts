@@ -16,11 +16,11 @@ export class DriverProcessPool {
  private lastUsedAt = new Map<LocalProviderId, number>();
  private sweepTimer: ReturnType<typeof setInterval> | null = null;
 
- constructor(drivers?: LocalAgentDriver[]) {
+ constructor(drivers?: LocalAgentDriver[], configDir?: string) {
   const list = drivers ?? [
-   createAntigravityDriver(),
-   new CodexAppServerDriver(),
-   createWorkBuddyDriver(),
+   createAntigravityDriver(configDir),
+   new CodexAppServerDriver(configDir),
+   createWorkBuddyDriver(configDir),
   ];
   for (const d of list) {
    this.drivers.set(d.id, d);
@@ -68,7 +68,7 @@ export class DriverProcessPool {
          models: [],
          errorMessage: `${d.name} 探测超时，请点刷新重试`,
         });
-       }, 10_000);
+       }, 15_000);
       }),
      ]);
     } finally {

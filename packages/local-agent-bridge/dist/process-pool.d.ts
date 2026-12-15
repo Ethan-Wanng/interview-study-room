@@ -3,7 +3,7 @@ export declare class DriverProcessPool {
     private drivers;
     private lastUsedAt;
     private sweepTimer;
-    constructor(drivers?: LocalAgentDriver[]);
+    constructor(drivers?: LocalAgentDriver[], configDir?: string);
     hasProvider(id: string): id is LocalProviderId;
     private touch;
     private sweepIdle;

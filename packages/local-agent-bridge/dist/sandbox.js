@@ -3,7 +3,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import * as nodeSea from 'node:sea';
-import { resolveBridgeConfigDir } from './config.js';
+import { readStoredBridgeProxyUrl, resolveBridgeConfigDir } from './config.js';
 export const SANDBOX_DIR_NAME = 'interview-study-empty-sandbox';
 const SAFE_CMD_ARG_RE = /^[A-Za-z0-9_.:@\/\\=-]+$/;
 const NPM_CMD_JS_RE = /["']?(?:%~dp0|%dp0%)[\\/]([^"'\r\n]+\.(?:mjs|cjs|js))["']?/gi;
@@ -34,80 +34,284 @@ export function ensureEmptySandboxDir(baseTmpDir, scope) {
     catch { }
     return dir;
 }
-const PROXY_CACHE_TTL_MS = 60_000;
-let proxyEnvCache = null;
-function normalizeProxyUrl(raw) {
+const PROXY_CACHE_TTL_MS = 5_000;
+const BASE_NO_PROXY = '127.0.0.1,localhost,::1,*.local';
+let proxyCache = new Map();
+export function invalidateProxyCache() {
+    proxyCache.clear();
+}
+function normalizeProxyUrl(raw, preferSocks5h = false) {
     const trimmed = raw.trim();
     if (!trimmed)
         return null;
     if (/^https?:\/\//i.test(trimmed))
-        return trimmed;
-    if (/^socks5?:\/\//i.test(trimmed))
-        return trimmed;
-    if (/^[a-z0-9.-]+:\d{1,5}$/i.test(trimmed))
-        return `http://${trimmed}`;
+        return trimmed.replace(/\/+$/, '');
+    if (/^socks5h?:\/\//i.test(trimmed)) {
+        const clean = trimmed.replace(/\/+$/, '');
+        return preferSocks5h ? clean.replace(/^socks5:\/\//i, 'socks5h://') : clean;
+    }
+    if (/^socks:\/\//i.test(trimmed)) {
+        const clean = trimmed.replace(/\/+$/, '');
+        return clean.replace(/^socks:\/\//i, preferSocks5h ? 'socks5h://' : 'socks5://');
+    }
+    if (/^[a-z0-9._-]+:\d{1,5}$/i.test(trimmed)) {
+        return `${preferSocks5h ? 'socks5h' : 'http'}://${trimmed}`;
+    }
     return null;
 }
-/**
- * Read Windows user-level Internet Settings proxy so background/daemon launches inherit active Clash/V2Ray/system proxies.
- */
-export function resolveSystemProxyEnv() {
-    if (process.env.HTTPS_PROXY ||
-        process.env.https_proxy ||
-        process.env.HTTP_PROXY ||
-        process.env.http_proxy ||
-        process.env.ALL_PROXY ||
-        process.env.all_proxy) {
-        return {};
+function mergeNoProxy(extra) {
+    const parts = new Set(BASE_NO_PROXY.split(','));
+    for (const raw of [process.env.NO_PROXY, process.env.no_proxy, extra]) {
+        if (!raw)
+            continue;
+        for (const seg of raw.split(/[,;\s]+/)) {
+            const s = seg.trim();
+            if (!s || s === '<local>')
+                continue;
+            parts.add(s);
+        }
     }
-    if (proxyEnvCache && Date.now() - proxyEnvCache.at < PROXY_CACHE_TTL_MS) {
-        return proxyEnvCache.env;
-    }
+    return [...parts].join(',');
+}
+function buildProxyEnvRecord(opts) {
     const env = {};
+    const httpUrl = opts.httpProxy || opts.httpsProxy || opts.allProxy;
+    const httpsUrl = opts.httpsProxy || opts.httpProxy || opts.allProxy;
+    const allUrl = opts.allProxy || opts.httpsProxy || opts.httpProxy;
+    if (httpUrl) {
+        env.HTTP_PROXY = httpUrl;
+        env.http_proxy = httpUrl;
+    }
+    if (httpsUrl) {
+        env.HTTPS_PROXY = httpsUrl;
+        env.https_proxy = httpsUrl;
+        // Go/gRPC clients (including Google Antigravity CLI) check grpc_proxy / HTTPS_PROXY
+        env.GRPC_PROXY = httpsUrl;
+        env.grpc_proxy = httpsUrl;
+    }
+    if (allUrl) {
+        env.ALL_PROXY = allUrl;
+        env.all_proxy = allUrl;
+    }
+    if (Object.keys(env).length > 0) {
+        env.NO_PROXY = opts.noProxy;
+        env.no_proxy = opts.noProxy;
+    }
+    return env;
+}
+function readOsSystemProxy() {
     if (process.platform === 'win32') {
         try {
             const regOut = execFileSync('reg.exe', ['query', 'HKCU\\Software\\Microsoft\\Windows\\CurrentVersion\\Internet Settings'], { encoding: 'utf8', timeout: 1200, windowsHide: true, stdio: ['ignore', 'pipe', 'ignore'] });
             const enableMatch = regOut.match(/ProxyEnable\s+REG_DWORD\s+(0x[0-9a-f]+|\d+)/i);
             const enabled = enableMatch ? parseInt(enableMatch[1], enableMatch[1].startsWith('0x') ? 16 : 10) !== 0 : false;
             const serverMatch = regOut.match(/ProxyServer\s+REG_SZ\s+([^\r\n]+)/i);
+            const overrideMatch = regOut.match(/ProxyOverride\s+REG_SZ\s+([^\r\n]+)/i);
             const rawServer = serverMatch?.[1]?.trim() ?? '';
+            const override = overrideMatch?.[1]?.trim();
             if (enabled && rawServer) {
+                let httpProxy;
+                let httpsProxy;
+                let allProxy;
                 if (rawServer.includes('=')) {
                     for (const part of rawServer.split(';')) {
-                        const [proto, val] = part.split('=').map(s => s.trim());
-                        if (!proto || !val)
+                        const eqIdx = part.indexOf('=');
+                        if (eqIdx <= 0)
                             continue;
-                        const url = normalizeProxyUrl(val);
-                        if (!url)
+                        const proto = part.slice(0, eqIdx).trim().toLowerCase();
+                        const val = part.slice(eqIdx + 1).trim();
+                        if (!val)
                             continue;
-                        if (proto.toLowerCase() === 'http')
-                            env.HTTP_PROXY = url;
-                        else if (proto.toLowerCase() === 'https')
-                            env.HTTPS_PROXY = url;
-                        else if (proto.toLowerCase() === 'socks' && !env.ALL_PROXY)
-                            env.ALL_PROXY = url.replace(/^http:\/\//i, 'socks5://');
+                        if (proto === 'http') {
+                            httpProxy = normalizeProxyUrl(val, false) ?? httpProxy;
+                        }
+                        else if (proto === 'https') {
+                            httpsProxy = normalizeProxyUrl(val, false) ?? httpsProxy;
+                        }
+                        else if (proto === 'socks') {
+                            allProxy = normalizeProxyUrl(val, true) ?? allProxy;
+                        }
                     }
-                    if (!env.HTTPS_PROXY && env.HTTP_PROXY)
-                        env.HTTPS_PROXY = env.HTTP_PROXY;
-                    if (!env.HTTP_PROXY && env.HTTPS_PROXY)
-                        env.HTTP_PROXY = env.HTTPS_PROXY;
+                    if (!httpsProxy && httpProxy)
+                        httpsProxy = httpProxy;
+                    if (!httpProxy && httpsProxy)
+                        httpProxy = httpsProxy;
                 }
                 else {
-                    const url = normalizeProxyUrl(rawServer);
+                    const url = normalizeProxyUrl(rawServer, false);
                     if (url) {
-                        env.HTTP_PROXY = url;
-                        env.HTTPS_PROXY = url;
+                        httpProxy = url;
+                        httpsProxy = url;
                     }
                 }
-                if (Object.keys(env).length > 0 && !process.env.NO_PROXY && !process.env.no_proxy) {
-                    env.NO_PROXY = '127.0.0.1,localhost';
+                return { httpProxy, httpsProxy, allProxy, override };
+            }
+            // Fallback: local file:// PAC script extraction (e.g. Clash/v2rayN PAC mode)
+            const pacMatch = regOut.match(/AutoConfigURL\s+REG_SZ\s+([^\r\n]+)/i);
+            const pacUrl = pacMatch?.[1]?.trim() ?? '';
+            if (pacUrl.startsWith('file://')) {
+                try {
+                    const pacPath = decodeURIComponent(new URL(pacUrl).pathname.replace(/^\/([A-Za-z]:)/, '$1'));
+                    if (fs.existsSync(pacPath)) {
+                        const text = fs.readFileSync(pacPath, 'utf8').slice(0, 64 * 1024);
+                        const mProxy = text.match(/\bPROXY\s+([a-z0-9._-]+:\d{1,5})/i);
+                        const mSocks = text.match(/\bSOCKS5?\s+([a-z0-9._-]+:\d{1,5})/i);
+                        if (mProxy?.[1]) {
+                            const u = normalizeProxyUrl(mProxy[1], false);
+                            if (u)
+                                return { httpProxy: u, httpsProxy: u, override };
+                        }
+                        if (mSocks?.[1]) {
+                            const u = normalizeProxyUrl(mSocks[1], true);
+                            if (u)
+                                return { allProxy: u, override };
+                        }
+                    }
                 }
+                catch { }
             }
         }
         catch { }
+        return {};
     }
-    proxyEnvCache = { at: Date.now(), env };
-    return env;
+    if (process.platform === 'darwin') {
+        try {
+            const out = execFileSync('scutil', ['--proxy'], {
+                encoding: 'utf8',
+                timeout: 1200,
+                stdio: ['ignore', 'pipe', 'ignore'],
+            });
+            const getVal = (key) => {
+                const m = out.match(new RegExp(`^\\s*${key}\\s*:\\s*([^\\r\\n]+)$`, 'm'));
+                return m?.[1]?.trim() ?? '';
+            };
+            let httpProxy;
+            let httpsProxy;
+            let allProxy;
+            if (getVal('HTTPEnable') === '1' && getVal('HTTPProxy') && getVal('HTTPPort')) {
+                httpProxy = `http://${getVal('HTTPProxy')}:${getVal('HTTPPort')}`;
+            }
+            if (getVal('HTTPSEnable') === '1' && getVal('HTTPSProxy') && getVal('HTTPSPort')) {
+                httpsProxy = `http://${getVal('HTTPSProxy')}:${getVal('HTTPSPort')}`;
+            }
+            if (getVal('SOCKSEnable') === '1' && getVal('SOCKSProxy') && getVal('SOCKSPort')) {
+                allProxy = `socks5h://${getVal('SOCKSProxy')}:${getVal('SOCKSPort')}`;
+            }
+            return { httpProxy, httpsProxy, allProxy };
+        }
+        catch { }
+        return {};
+    }
+    return {};
+}
+/**
+ * Resolve effective proxy in priority order:
+ * 1) User-configured bridge proxy (config.json proxyUrl)
+ * 2) Process environment variables (HTTPS_PROXY / HTTP_PROXY / ALL_PROXY)
+ * 3) OS system proxy (Windows Internet Settings / macOS scutil)
+ */
+export function resolveEffectiveProxy(configDir) {
+    const cacheKey = configDir || '__default__';
+    const hit = proxyCache.get(cacheKey);
+    if (hit && Date.now() - hit.at < PROXY_CACHE_TTL_MS) {
+        return hit.info;
+    }
+    const configuredProxy = readStoredBridgeProxyUrl(configDir);
+    let info;
+    if (configuredProxy) {
+        const isSocks = /^socks/i.test(configuredProxy);
+        const normalized = normalizeProxyUrl(configuredProxy, isSocks) || configuredProxy;
+        const noProxy = mergeNoProxy();
+        const httpProxy = isSocks ? undefined : normalized;
+        const httpsProxy = isSocks ? undefined : normalized;
+        const allProxy = isSocks ? normalized : undefined;
+        const env = buildProxyEnvRecord({ httpProxy, httpsProxy, allProxy, noProxy });
+        info = {
+            source: 'manual',
+            configuredProxy,
+            httpProxy,
+            httpsProxy,
+            allProxy,
+            noProxy,
+            displayUrl: normalized,
+            fingerprint: `manual|${normalized}`,
+            env,
+        };
+    }
+    else {
+        const envHttp = normalizeProxyUrl(process.env.HTTP_PROXY || process.env.http_proxy || '', false) || undefined;
+        const envHttps = normalizeProxyUrl(process.env.HTTPS_PROXY || process.env.https_proxy || '', false) || undefined;
+        const envAll = normalizeProxyUrl(process.env.ALL_PROXY || process.env.all_proxy || '', true) || undefined;
+        if (envHttp || envHttps || envAll) {
+            const noProxy = mergeNoProxy();
+            const env = buildProxyEnvRecord({ httpProxy: envHttp, httpsProxy: envHttps, allProxy: envAll, noProxy });
+            const displayUrl = envHttps || envHttp || envAll;
+            info = {
+                source: 'env',
+                httpProxy: envHttp,
+                httpsProxy: envHttps,
+                allProxy: envAll,
+                noProxy,
+                displayUrl,
+                fingerprint: `env|${envHttp || ''}|${envHttps || ''}|${envAll || ''}`,
+                env,
+            };
+        }
+        else {
+            const sys = readOsSystemProxy();
+            if (sys.httpProxy || sys.httpsProxy || sys.allProxy) {
+                const noProxy = mergeNoProxy(sys.override);
+                const env = buildProxyEnvRecord({
+                    httpProxy: sys.httpProxy,
+                    httpsProxy: sys.httpsProxy,
+                    allProxy: sys.allProxy,
+                    noProxy,
+                });
+                const displayUrl = sys.httpsProxy || sys.httpProxy || sys.allProxy;
+                info = {
+                    source: 'system',
+                    httpProxy: sys.httpProxy,
+                    httpsProxy: sys.httpsProxy,
+                    allProxy: sys.allProxy,
+                    noProxy,
+                    displayUrl,
+                    fingerprint: `system|${sys.httpProxy || ''}|${sys.httpsProxy || ''}|${sys.allProxy || ''}`,
+                    env,
+                };
+            }
+            else {
+                info = {
+                    source: 'direct',
+                    noProxy: mergeNoProxy(),
+                    fingerprint: 'direct',
+                    env: {},
+                };
+            }
+        }
+    }
+    proxyCache.set(cacheKey, { at: Date.now(), info });
+    return info;
+}
+/**
+ * Backward-compatible helper returning proxy env vars to merge into child processes.
+ */
+export function resolveSystemProxyEnv(configDir) {
+    return resolveEffectiveProxy(configDir).env;
+}
+export function buildChildProcessEnv(configDir, extraEnv) {
+    const effective = resolveEffectiveProxy(configDir);
+    const base = { ...process.env };
+    // If user configured a manual proxy, override any stale inherited proxy env vars
+    if (effective.source === 'manual') {
+        for (const k of ['HTTP_PROXY', 'http_proxy', 'HTTPS_PROXY', 'https_proxy', 'ALL_PROXY', 'all_proxy', 'GRPC_PROXY', 'grpc_proxy']) {
+            delete base[k];
+        }
+    }
+    return {
+        ...base,
+        ...effective.env,
+        ...(extraEnv || {}),
+    };
 }
 function resolveCmdShimTarget(cmdPath) {
     try {
@@ -322,15 +526,13 @@ export function resolveSafeCommand(binNameOrPath, args, configDir) {
         viaCmd: false,
     };
 }
-export function spawnSafeProcess(resolved, sandboxCwd, extraEnv) {
-    const sysProxy = resolveSystemProxyEnv();
-    const hasSysProxy = Object.keys(sysProxy).length > 0;
+export function spawnSafeProcess(resolved, sandboxCwd, extraEnv, configDir) {
     return spawn(resolved.command, resolved.args, {
         cwd: sandboxCwd,
         shell: false,
         windowsHide: true,
         stdio: ['pipe', 'pipe', 'pipe'],
-        env: hasSysProxy || extraEnv ? { ...sysProxy, ...process.env, ...(extraEnv || {}) } : process.env,
+        env: buildChildProcessEnv(configDir, extraEnv),
     });
 }
 export async function probeCommandVersion(binNameOrPath, sandboxCwd, timeoutMs = 5000) {

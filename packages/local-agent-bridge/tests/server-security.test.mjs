@@ -9,13 +9,16 @@ import {
   buildLocalPairingUrl,
   buildMobilePairingUrl,
   BridgeRelayClient,
+  createProxiedWebSocket,
   DriverProcessPool,
   ensureEmptySandboxDir,
   loadOrCreateBridgeConfig,
+  proxyFetch,
   renderPairingQr,
   resolveSafeCommand,
   startBridgeServer,
 } from '../dist/index.js';
+import net from 'node:net';
 
 function rawHttpRequest(port, { method = 'GET', path: reqPath = '/', headers = {}, body = undefined }) {
   return new Promise((resolve, reject) => {
@@ -402,9 +405,222 @@ test('BridgeRelayClient forwards providers RPC and NDJSON streams over WebSocket
     const streamEvents = parsed.filter(f => f.id === 'st1');
     assert.ok(streamEvents.some(f => f.t === 'ndjson' && f.event?.t === 'delta' && f.event?.text === 'answer chunk'));
     assert.ok(streamEvents.some(f => f.t === 'stream_end'));
+
+    // Idempotent reconnect: calling connect() with the exact same room/secret keeps the live socket intact
+    const countBefore = wsSrv.receivedFrames.length;
+    relay.connect({
+      relayUrl: `ws://127.0.0.1:${wsPort}/api/bridge-relay/ws`,
+      relaySecret: 'rly_' + 'b'.repeat(64),
+      roomKey: 'user:test',
+    });
+    assert.equal(relay.getStatus().connected, true);
+    wsSrv.sendText(JSON.stringify({ id: 'rpc2', op: 'providers' }));
+    for (let i = 0; i < 20 && wsSrv.receivedFrames.length <= countBefore; i++) {
+      await new Promise(r => setTimeout(r, 30));
+    }
+    assert.ok(wsSrv.receivedFrames.some(s => JSON.parse(s).id === 'rpc2'));
   } finally {
     relay.disconnect();
     await pool.disposeAll();
     await wsSrv.close();
+  }
+});
+
+test('proxy config and login status/input routes enforce loopback-only access and persist proxyUrl', async () => {
+  const mockDriver = {
+    id: 'antigravity',
+    name: 'Mock AGY',
+    async detect() {
+      return { id: 'antigravity', name: 'Mock AGY', status: 'auth_required', models: [] };
+    },
+    async streamTurn() {},
+    async dispose() {},
+  };
+  const tmpHome = fs.mkdtempSync(path.join(os.tmpdir(), 'brg-prx-'));
+  const token = 'brg_' + 'c'.repeat(64);
+  const running = await startBridgeServer({
+    port: 0,
+    token,
+    configDir: tmpHome,
+    pool: new DriverProcessPool([mockDriver]),
+  });
+
+  try {
+    running.allowHost('https://tunnel-proxy-test.trycloudflare.com');
+
+    // Tunnel host cannot read/modify proxy config or submit login input
+    const blockedProxy = await rawHttpRequest(running.port, {
+      method: 'GET',
+      path: '/v1/config/proxy',
+      headers: { Host: 'tunnel-proxy-test.trycloudflare.com', Authorization: `Bearer ${token}` },
+    });
+    assert.equal(blockedProxy.status, 403);
+
+    const blockedLoginInput = await rawHttpRequest(running.port, {
+      method: 'POST',
+      path: '/v1/tools/login/input',
+      headers: {
+        Host: 'tunnel-proxy-test.trycloudflare.com',
+        Authorization: `Bearer ${token}`,
+        'Content-Type': 'application/json',
+      },
+      body: JSON.stringify({ provider: 'antigravity', code: '123456' }),
+    });
+    assert.equal(blockedLoginInput.status, 403);
+
+    // Loopback can save proxyUrl and persist it
+    const saveRes = await rawHttpRequest(running.port, {
+      method: 'POST',
+      path: '/v1/config/proxy',
+      headers: {
+        Host: `127.0.0.1:${running.port}`,
+        Authorization: `Bearer ${token}`,
+        'Content-Type': 'application/json',
+      },
+      body: JSON.stringify({ proxyUrl: '127.0.0.1:7897' }),
+    });
+    assert.equal(saveRes.status, 200);
+    const savedJson = JSON.parse(saveRes.body);
+    assert.equal(savedJson.ok, true);
+    assert.equal(savedJson.configuredProxy, 'http://127.0.0.1:7897');
+    assert.equal(savedJson.effectiveProxy, 'http://127.0.0.1:7897');
+    assert.equal(savedJson.source, 'manual');
+
+    // Invalid proxy scheme rejected
+    const badProxy = await rawHttpRequest(running.port, {
+      method: 'POST',
+      path: '/v1/config/proxy',
+      headers: {
+        Host: `127.0.0.1:${running.port}`,
+        Authorization: `Bearer ${token}`,
+        'Content-Type': 'application/json',
+      },
+      body: JSON.stringify({ proxyUrl: 'ftp://127.0.0.1:21' }),
+    });
+    assert.equal(badProxy.status, 400);
+
+    // Clear proxy
+    const clearRes = await rawHttpRequest(running.port, {
+      method: 'POST',
+      path: '/v1/config/proxy',
+      headers: {
+        Host: `127.0.0.1:${running.port}`,
+        Authorization: `Bearer ${token}`,
+        'Content-Type': 'application/json',
+      },
+      body: JSON.stringify({ proxyUrl: '' }),
+    });
+    assert.equal(clearRes.status, 200);
+    assert.equal(JSON.parse(clearRes.body).configuredProxy, '');
+
+    // Login status & input on loopback when no session active
+    const stRes = await rawHttpRequest(running.port, {
+      method: 'GET',
+      path: '/v1/tools/login/status?provider=antigravity',
+      headers: { Host: `127.0.0.1:${running.port}`, Authorization: `Bearer ${token}` },
+    });
+    assert.equal(stRes.status, 200);
+    assert.equal(JSON.parse(stRes.body).active, false);
+
+    const emptyCode = await rawHttpRequest(running.port, {
+      method: 'POST',
+      path: '/v1/tools/login/input',
+      headers: {
+        Host: `127.0.0.1:${running.port}`,
+        Authorization: `Bearer ${token}`,
+        'Content-Type': 'application/json',
+      },
+      body: JSON.stringify({ provider: 'antigravity', code: '   ' }),
+    });
+    assert.equal(emptyCode.status, 400);
+  } finally {
+    await running.close();
+    fs.rmSync(tmpHome, { recursive: true, force: true });
+  }
+});
+
+test('proxyFetch and createProxiedWebSocket work through an HTTP CONNECT proxy without TUN', async () => {
+  // Upstream HTTP + WS target server
+  const wsSrv = createMinimalWsServer();
+  const wsPort = await wsSrv.listen();
+  const httpTarget = http.createServer((req, res) => {
+    res.writeHead(200, { 'Content-Type': 'application/json' });
+    res.end(JSON.stringify({ ok: true, path: req.url }));
+  });
+  await new Promise(resolve => httpTarget.listen(0, '127.0.0.1', resolve));
+  const httpPort = httpTarget.address().port;
+
+  // Minimal HTTP CONNECT proxy server
+  let connectCount = 0;
+  let plainForwardCount = 0;
+  const proxyServer = http.createServer((req, res) => {
+    plainForwardCount += 1;
+    const u = new URL(req.url);
+    const upReq = http.request(
+      { host: '127.0.0.1', port: Number(u.port), path: u.pathname + u.search, method: req.method, headers: req.headers },
+      upRes => {
+        res.writeHead(upRes.statusCode || 200, upRes.headers);
+        upRes.pipe(res);
+      },
+    );
+    req.pipe(upReq);
+  });
+  proxyServer.on('connect', (req, clientSocket, head) => {
+    connectCount += 1;
+    const [, portStr] = String(req.url).split(':');
+    const up = net.connect(Number(portStr), '127.0.0.1', () => {
+      clientSocket.write('HTTP/1.1 200 Connection Established\r\n\r\n');
+      if (head && head.length) up.write(head);
+      up.pipe(clientSocket);
+      clientSocket.pipe(up);
+    });
+    up.on('error', () => clientSocket.destroy());
+    clientSocket.on('error', () => up.destroy());
+  });
+  await new Promise(resolve => proxyServer.listen(0, '127.0.0.1', resolve));
+  const proxyPort = proxyServer.address().port;
+
+  try {
+    // Use non-loopback hostname so proxy isn't bypassed; our mock proxy maps it straight to 127.0.0.1
+    const proxyEnv = { httpProxy: `http://127.0.0.1:${proxyPort}`, httpsProxy: `http://127.0.0.1:${proxyPort}` };
+
+    const fetchRes = await proxyFetch(`http://mock-upstream.test:${httpPort}/hello`, {}, { proxyEnv });
+    assert.equal(fetchRes.status, 200);
+    const data = await fetchRes.json();
+    assert.deepEqual(data, { ok: true, path: '/hello' });
+    assert.equal(plainForwardCount, 1);
+
+    const ws = createProxiedWebSocket(`ws://mock-ws.test:${wsPort}/api/bridge-relay/ws`, proxyEnv);
+    await new Promise((resolve, reject) => {
+      const t = setTimeout(() => reject(new Error('proxied ws open timeout')), 5000);
+      ws.addEventListener('open', () => {
+        clearTimeout(t);
+        resolve();
+      });
+      ws.addEventListener('error', err => {
+        clearTimeout(t);
+        reject(err instanceof Error ? err : new Error(String(err)));
+      });
+    });
+
+    const receivedOnClient = [];
+    ws.addEventListener('message', ev => receivedOnClient.push(ev.data));
+    ws.send('hello-via-connect');
+    for (let i = 0; i < 30 && wsSrv.receivedFrames.length === 0; i++) {
+      await new Promise(r => setTimeout(r, 30));
+    }
+    assert.equal(wsSrv.receivedFrames[0], 'hello-via-connect');
+
+    wsSrv.sendText('reply-via-connect');
+    for (let i = 0; i < 30 && receivedOnClient.length === 0; i++) {
+      await new Promise(r => setTimeout(r, 30));
+    }
+    assert.equal(receivedOnClient[0], 'reply-via-connect');
+    assert.equal(connectCount >= 1, true);
+    ws.close();
+  } finally {
+    await wsSrv.close();
+    await new Promise(resolve => httpTarget.close(() => resolve()));
+    await new Promise(resolve => proxyServer.close(() => resolve()));
   }
 });

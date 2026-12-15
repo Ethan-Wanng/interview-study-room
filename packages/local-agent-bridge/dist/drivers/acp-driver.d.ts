@@ -8,6 +8,7 @@ type AcpDriverConfig = {
     installHint: string;
     loginHint: string;
     fallbackModelLabel: string;
+    configDir?: string;
 };
 export declare class AcpStdioDriver implements LocalAgentDriver {
     private readonly cfg;
@@ -20,6 +21,7 @@ export declare class AcpStdioDriver implements LocalAgentDriver {
     private sandboxDir;
     private binaryPath;
     private cachedVersion;
+    private activeProxyFingerprint;
     private sessionListeners;
     private webSearchSessions;
     private sessionActivity;
@@ -31,6 +33,6 @@ export declare class AcpStdioDriver implements LocalAgentDriver {
     streamTurn(input: StreamTurnInput): Promise<void>;
     dispose(): Promise<void>;
 }
-export declare function createAntigravityDriver(): LocalAgentDriver;
-export declare function createWorkBuddyDriver(): LocalAgentDriver;
+export declare function createAntigravityDriver(configDir?: string): LocalAgentDriver;
+export declare function createWorkBuddyDriver(configDir?: string): LocalAgentDriver;
 export {};

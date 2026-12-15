@@ -1,4 +1,5 @@
 export * from './config.js';
+export * from './proxy-net.js';
 export * from './sandbox.js';
 export * from './jsonrpc-stdio.js';
 export * from './process-pool.js';

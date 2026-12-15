@@ -4,7 +4,7 @@ import os from 'node:os';
 import path from 'node:path';
 
 export const BRIDGE_NAME = 'interview-study-bridge';
-export const BRIDGE_VERSION = '1.0.7';
+export const BRIDGE_VERSION = '1.0.8';
 export const DEFAULT_BRIDGE_PORT = 43180;
 
 export const DEFAULT_ALLOWED_ORIGINS = [
@@ -22,12 +22,36 @@ const RELAY_SECRET_RE = /^rly_[a-f0-9]{64}$/;
 export type StoredBridgeConfig = {
   token: string;
   allowedOrigins: string[];
+  proxyUrl?: string;
   relayUrl?: string;
   relaySecret?: string;
   relayRoomKey?: string;
   createdAt: number;
   updatedAt: number;
 };
+
+export function normalizeConfiguredProxyUrl(raw: unknown): string | undefined {
+  if (typeof raw !== 'string') return undefined;
+  const trimmed = raw.trim();
+  if (!trimmed) return undefined;
+  const candidate = /^[a-z][a-z0-9+.-]*:\/\//i.test(trimmed)
+    ? trimmed
+    : /^[a-z0-9._-]+:\d{1,5}$/i.test(trimmed)
+      ? `http://${trimmed}`
+      : '';
+  if (!candidate) return undefined;
+  try {
+    const u = new URL(candidate);
+    const proto = u.protocol.toLowerCase();
+    if (proto !== 'http:' && proto !== 'https:' && proto !== 'socks5:' && proto !== 'socks5h:' && proto !== 'socks:') {
+      return undefined;
+    }
+    if (!u.hostname) return undefined;
+    return u.toString().replace(/\/+$/, '');
+  } catch {
+    return undefined;
+  }
+}
 
 export function resolveBridgeConfigDir(overrideDir?: string): string {
   if (overrideDir) return overrideDir;
@@ -106,6 +130,7 @@ export function loadOrCreateBridgeConfig(opts?: {
     ...(opts?.extraAllowedOrigins ?? []),
   ]);
 
+  const proxyUrl = normalizeConfiguredProxyUrl(existing?.proxyUrl);
   const relayUrl = normalizeRelayWsUrl(existing?.relayUrl);
   const relaySecret = typeof existing?.relaySecret === 'string' && RELAY_SECRET_RE.test(existing.relaySecret)
     ? existing.relaySecret
@@ -117,6 +142,7 @@ export function loadOrCreateBridgeConfig(opts?: {
   const config: StoredBridgeConfig = {
     token: validToken,
     allowedOrigins: mergedOrigins,
+    ...(proxyUrl ? { proxyUrl } : {}),
     ...(relayUrl && relaySecret ? { relayUrl, relaySecret, ...(relayRoomKey ? { relayRoomKey } : {}) } : {}),
     createdAt: typeof existing?.createdAt === 'number' && existing.createdAt > 0 ? existing.createdAt : now,
     updatedAt: now,
@@ -158,6 +184,46 @@ export function updateBridgeRelayConfig(
       relayUrl,
       relaySecret,
       ...(relayRoomKey ? { relayRoomKey } : {}),
+      updatedAt: Date.now(),
+    };
+  }
+  fs.writeFileSync(configPath, JSON.stringify(next, null, 2) + '\n', { encoding: 'utf8', mode: 0o600 });
+  try {
+    fs.chmodSync(configPath, 0o600);
+  } catch {}
+  return { configPath, config: next };
+}
+
+export function readStoredBridgeProxyUrl(configDir?: string): string | undefined {
+  const dir = resolveBridgeConfigDir(configDir);
+  const configPath = path.join(dir, 'config.json');
+  if (!fs.existsSync(configPath)) return undefined;
+  try {
+    const raw = JSON.parse(fs.readFileSync(configPath, 'utf8')) as Partial<StoredBridgeConfig>;
+    return normalizeConfiguredProxyUrl(raw?.proxyUrl);
+  } catch {
+    return undefined;
+  }
+}
+
+export function updateBridgeProxyConfig(
+  rawProxyUrl: string | null,
+  opts?: { configDir?: string },
+): { configPath: string; config: StoredBridgeConfig } {
+  const { configPath, config } = loadOrCreateBridgeConfig({ configDir: opts?.configDir });
+  let next: StoredBridgeConfig;
+  if (rawProxyUrl === null || !rawProxyUrl.trim()) {
+    const rest = { ...config };
+    delete rest.proxyUrl;
+    next = { ...rest, updatedAt: Date.now() };
+  } else {
+    const normalized = normalizeConfiguredProxyUrl(rawProxyUrl);
+    if (!normalized) {
+      throw new Error('代理地址格式无效（支持 http://、https://、socks5://、socks5h:// 或 host:port）');
+    }
+    next = {
+      ...config,
+      proxyUrl: normalized,
       updatedAt: Date.now(),
     };
   }

@@ -6,13 +6,20 @@ import {
   isAllowedOrigin,
   isLoopbackHostHeader,
   normalizeAllowedHost,
+  updateBridgeProxyConfig,
   updateBridgeRelayConfig,
   verifyBearerToken,
 } from './config.js';
 import { BridgeError, type LocalProviderId } from './drivers/types.js';
 import { DriverProcessPool } from './process-pool.js';
 import { BridgeRelayClient, parseStreamMessages } from './relay-client.js';
-import { installProviderTool, launchProviderLogin } from './tool-installer.js';
+import { invalidateProxyCache, resolveEffectiveProxy } from './sandbox.js';
+import {
+  getProviderLoginStatus,
+  installProviderTool,
+  launchProviderLogin,
+  submitProviderLoginCode,
+} from './tool-installer.js';
 
 export type BridgeServerOptions = {
   port: number;
@@ -83,8 +90,8 @@ export async function startBridgeServer(opts: BridgeServerOptions): Promise<{
   allowHost: (hostOrUrl: string) => void;
   close: () => Promise<void>;
 }> {
-  const pool = opts.pool ?? new DriverProcessPool();
-  const relayClient = opts.relayClient ?? new BridgeRelayClient(pool);
+  const pool = opts.pool ?? new DriverProcessPool(undefined, opts.configDir);
+  const relayClient = opts.relayClient ?? new BridgeRelayClient(pool, opts.configDir);
   let actualPort = opts.port;
   const extraHosts = new Set<string>();
   for (const item of opts.allowHosts ?? []) {
@@ -166,10 +173,57 @@ export async function startBridgeServer(opts: BridgeServerOptions): Promise<{
       return;
     }
 
-    // 6. Loopback-only management routes (/v1/relay/*, /v1/tools/*)
-    if (pathname.startsWith('/v1/relay/') || pathname.startsWith('/v1/tools/')) {
+    // 6. Loopback-only management routes (/v1/relay/*, /v1/tools/*, /v1/config/*)
+    if (pathname.startsWith('/v1/relay/') || pathname.startsWith('/v1/tools/') || pathname.startsWith('/v1/config/')) {
       if (!isLoopbackHostHeader(req.headers.host, actualPort)) {
         writeJson(res, 403, { error: 'forbidden_host', message: '管理接口仅限本机访问' }, corsHeaders);
+        return;
+      }
+
+      if (reqMethod === 'GET' && pathname === '/v1/config/proxy') {
+        const eff = resolveEffectiveProxy(opts.configDir);
+        writeJson(
+          res,
+          200,
+          {
+            ok: true,
+            configuredProxy: eff.configuredProxy || '',
+            effectiveProxy: eff.displayUrl || '',
+            source: eff.source,
+          },
+          corsHeaders,
+        );
+        return;
+      }
+
+      if (reqMethod === 'POST' && pathname === '/v1/config/proxy') {
+        try {
+          const body = (await readJsonBody(req)) as Record<string, unknown>;
+          const rawProxy = typeof body.proxyUrl === 'string' ? body.proxyUrl.trim() : '';
+          updateBridgeProxyConfig(rawProxy || null, { configDir: opts.configDir });
+          invalidateProxyCache();
+          await pool.disposeAll();
+          relayClient.reconnectIfConfigured();
+          const eff = resolveEffectiveProxy(opts.configDir);
+          writeJson(
+            res,
+            200,
+            {
+              ok: true,
+              configuredProxy: eff.configuredProxy || '',
+              effectiveProxy: eff.displayUrl || '',
+              source: eff.source,
+            },
+            corsHeaders,
+          );
+        } catch (err) {
+          writeJson(
+            res,
+            400,
+            { error: 'bad_request', message: err instanceof Error ? err.message : '保存代理配置失败' },
+            corsHeaders,
+          );
+        }
         return;
       }
 
@@ -281,6 +335,48 @@ export async function startBridgeServer(opts: BridgeServerOptions): Promise<{
         return;
       }
 
+      if (reqMethod === 'GET' && pathname === '/v1/tools/login/status') {
+        const q = new URL(rawUrl, 'http://127.0.0.1').searchParams;
+        const providerRaw = (q.get('provider') || '').trim().toLowerCase();
+        if (!pool.hasProvider(providerRaw)) {
+          writeJson(res, 400, { error: 'bad_request', message: `不支持的客户端：${providerRaw || '(空)'}` }, corsHeaders);
+          return;
+        }
+        writeJson(res, 200, { ok: true, ...getProviderLoginStatus(providerRaw as LocalProviderId) }, corsHeaders);
+        return;
+      }
+
+      if (reqMethod === 'POST' && pathname === '/v1/tools/login/input') {
+        try {
+          const body = (await readJsonBody(req)) as Record<string, unknown>;
+          const providerRaw = typeof body.provider === 'string' ? body.provider.trim().toLowerCase() : '';
+          const code = typeof body.code === 'string' ? body.code : '';
+          if (!pool.hasProvider(providerRaw)) {
+            writeJson(res, 400, { error: 'bad_request', message: `不支持的客户端：${providerRaw || '(空)'}` }, corsHeaders);
+            return;
+          }
+          const loginRes = await submitProviderLoginCode(providerRaw as LocalProviderId, code);
+          let refreshed = undefined;
+          if (loginRes.status === 'succeeded') {
+            refreshed = await pool.refreshProvider(providerRaw as LocalProviderId).catch(() => undefined);
+          }
+          writeJson(
+            res,
+            200,
+            { ok: true, ...loginRes, ...(refreshed ? { provider: refreshed } : {}) },
+            corsHeaders,
+          );
+        } catch (err) {
+          writeJson(
+            res,
+            400,
+            { error: 'login_input_error', message: err instanceof Error ? err.message : '提交授权码失败' },
+            corsHeaders,
+          );
+        }
+        return;
+      }
+
       writeJson(res, 404, { error: 'not_found', message: '接口不存在' }, corsHeaders);
       return;
     }
@@ -344,6 +440,14 @@ export async function startBridgeServer(opts: BridgeServerOptions): Promise<{
 
       let finalModel = `local:${providerRaw}/${model || 'default'}`;
       sendEvent({ t: 'start' });
+      const keepAlive = setInterval(() => {
+        if (!closed && !res.writableEnded) {
+          sendEvent({ t: 'ping' });
+        }
+      }, 15_000);
+      if (typeof (keepAlive as { unref?: () => void }).unref === 'function') {
+        (keepAlive as { unref: () => void }).unref();
+      }
 
       try {
         await pool.streamTurn(providerRaw, {
@@ -375,6 +479,7 @@ export async function startBridgeServer(opts: BridgeServerOptions): Promise<{
           sendEvent({ t: 'error', code, message });
         }
       } finally {
+        clearInterval(keepAlive);
         res.off('close', onClose);
         if (!closed && !res.writableEnded) {
           res.end();

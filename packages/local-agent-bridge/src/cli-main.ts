@@ -151,6 +151,12 @@ export async function runCli(argv: string[]): Promise<void> {
 
   if (daemonMode) {
     writeDaemonPidFile(running.port);
+    process.on('uncaughtException', err => {
+      console.error('[interview-bridge uncaughtException]', err instanceof Error ? err.stack || err.message : String(err));
+    });
+    process.on('unhandledRejection', reason => {
+      console.error('[interview-bridge unhandledRejection]', reason instanceof Error ? reason.stack || reason.message : String(reason));
+    });
   }
 
   if (config.relayUrl && config.relaySecret) {

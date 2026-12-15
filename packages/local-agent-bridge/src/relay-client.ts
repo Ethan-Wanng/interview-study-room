@@ -1,6 +1,8 @@
 import { BRIDGE_VERSION } from './config.js';
 import { BridgeError, type LocalProviderId, type StreamTurnMessage } from './drivers/types.js';
 import type { DriverProcessPool } from './process-pool.js';
+import { createProxiedWebSocket, WS_OPEN, type BridgeWebSocketLike } from './proxy-net.js';
+import { resolveEffectiveProxy } from './sandbox.js';
 
 const VALID_ROLES = new Set(['user', 'assistant']);
 
@@ -38,17 +40,21 @@ export type RelayConnectOpts = {
 };
 
 export class BridgeRelayClient {
-  private ws: WebSocket | null = null;
+  private ws: BridgeWebSocketLike | null = null;
   private cfg: RelayConnectOpts | null = null;
   private stopped = true;
   private connected = false;
   private lastError = '';
+  private lastActivityAt = 0;
   private backoffMs = 2000;
   private reconnectTimer: ReturnType<typeof setTimeout> | null = null;
   private heartbeatTimer: ReturnType<typeof setInterval> | null = null;
   private activeStreams = new Map<string, AbortController>();
 
-  constructor(private readonly pool: DriverProcessPool) {}
+  constructor(
+    private readonly pool: DriverProcessPool,
+    private readonly configDir?: string,
+  ) {}
 
   getStatus(): RelayStatus {
     return {
@@ -60,13 +66,34 @@ export class BridgeRelayClient {
     };
   }
 
-  connect(opts: RelayConnectOpts): void {
+  connect(opts: RelayConnectOpts, forceReconnect = false): void {
+    // Idempotent connect: never kill a healthy live socket for the exact same relay room/secret
+    if (
+      !forceReconnect &&
+      !this.stopped &&
+      this.connected &&
+      this.ws &&
+      this.ws.readyState === WS_OPEN &&
+      this.cfg &&
+      this.cfg.relayUrl === opts.relayUrl &&
+      this.cfg.relaySecret === opts.relaySecret &&
+      this.cfg.roomKey === opts.roomKey &&
+      Date.now() - this.lastActivityAt < 45_000
+    ) {
+      return;
+    }
     this.disconnect();
     this.cfg = { ...opts };
     this.stopped = false;
     this.lastError = '';
     this.backoffMs = 2000;
     this.openSocket();
+  }
+
+  reconnectIfConfigured(): void {
+    if (!this.cfg || this.stopped) return;
+    const saved = { ...this.cfg };
+    this.connect(saved, true);
   }
 
   disconnect(): void {
@@ -101,14 +128,27 @@ export class BridgeRelayClient {
     }
   }
 
-  private startHeartbeat(ws: WebSocket): void {
+  private startHeartbeat(ws: BridgeWebSocketLike): void {
     this.stopHeartbeat();
+    this.lastActivityAt = Date.now();
     this.heartbeatTimer = setInterval(() => {
-      if (this.ws !== ws || ws.readyState !== WebSocket.OPEN) return;
+      if (this.ws !== ws || ws.readyState !== WS_OPEN) return;
+      // Detect half-open TCP sockets after laptop sleep / Wi-Fi switch / proxy restart
+      if (Date.now() - this.lastActivityAt > 45_000) {
+        this.lastError = '云端中继心跳超时，正在重连';
+        try {
+          ws.close(4000, 'heartbeat_timeout');
+        } catch {}
+        return;
+      }
       try {
         ws.send('ping');
-      } catch {}
-    }, 25_000);
+      } catch {
+        try {
+          ws.close(4000, 'ping_send_failed');
+        } catch {}
+      }
+    }, 20_000);
     if (typeof (this.heartbeatTimer as { unref?: () => void }).unref === 'function') {
       (this.heartbeatTimer as { unref: () => void }).unref();
     }
@@ -117,7 +157,8 @@ export class BridgeRelayClient {
   private scheduleReconnect(): void {
     if (this.stopped || !this.cfg) return;
     if (this.reconnectTimer) return;
-    const wait = this.backoffMs;
+    const jitter = Math.round(Math.random() * 600);
+    const wait = this.backoffMs + jitter;
     this.backoffMs = Math.min(30_000, Math.round(this.backoffMs * 1.8));
     this.reconnectTimer = setTimeout(() => {
       this.reconnectTimer = null;
@@ -136,9 +177,10 @@ export class BridgeRelayClient {
     u.searchParams.set('secret', this.cfg.relaySecret);
     u.searchParams.set('v', BRIDGE_VERSION);
 
-    let ws: WebSocket;
+    let ws: BridgeWebSocketLike;
     try {
-      ws = new WebSocket(u.toString());
+      const proxyInfo = resolveEffectiveProxy(this.configDir);
+      ws = createProxiedWebSocket(u.toString(), proxyInfo);
     } catch (err) {
       this.lastError = err instanceof Error ? err.message : 'WebSocket 创建失败';
       this.scheduleReconnect();
@@ -150,12 +192,14 @@ export class BridgeRelayClient {
       if (this.ws !== ws) return;
       this.connected = true;
       this.lastError = '';
+      this.lastActivityAt = Date.now();
       this.backoffMs = 2000;
       this.startHeartbeat(ws);
     });
 
     ws.addEventListener('message', event => {
       if (this.ws !== ws) return;
+      this.lastActivityAt = Date.now();
       const raw = typeof event.data === 'string' ? event.data : '';
       if (!raw || raw === 'pong') return;
       let msg: Record<string, unknown>;
@@ -189,14 +233,14 @@ export class BridgeRelayClient {
     });
   }
 
-  private sendJson(ws: WebSocket, payload: unknown): void {
-    if (this.ws !== ws || ws.readyState !== WebSocket.OPEN) return;
+  private sendJson(ws: BridgeWebSocketLike, payload: unknown): void {
+    if (this.ws !== ws || ws.readyState !== WS_OPEN) return;
     try {
       ws.send(JSON.stringify(payload));
     } catch {}
   }
 
-  private async handleCommand(ws: WebSocket, msg: Record<string, unknown>): Promise<void> {
+  private async handleCommand(ws: BridgeWebSocketLike, msg: Record<string, unknown>): Promise<void> {
     const id = typeof msg.id === 'string' ? msg.id : '';
     const op = typeof msg.op === 'string' ? msg.op : '';
     if (!id || !op) return;
@@ -268,6 +312,14 @@ export class BridgeRelayClient {
       let finalModel = `local:${providerRaw}/${model || 'default'}`;
 
       this.sendJson(ws, { id, t: 'ndjson', event: { t: 'start' } });
+      const keepAlive = setInterval(() => {
+        if (!ctl.signal.aborted) {
+          this.sendJson(ws, { id, t: 'ndjson', event: { t: 'ping' } });
+        }
+      }, 15_000);
+      if (typeof (keepAlive as { unref?: () => void }).unref === 'function') {
+        (keepAlive as { unref: () => void }).unref();
+      }
 
       try {
         await this.pool.streamTurn(providerRaw as LocalProviderId, {
@@ -299,6 +351,7 @@ export class BridgeRelayClient {
           this.sendJson(ws, { id, t: 'ndjson', event: { t: 'error', code, message } });
         }
       } finally {
+        clearInterval(keepAlive);
         this.activeStreams.delete(id);
         this.sendJson(ws, { id, t: 'stream_end' });
       }

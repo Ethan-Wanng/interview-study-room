@@ -4,7 +4,8 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { BridgeError } from './drivers/types.js';
-import { ensureEmptySandboxDir, getManagedToolsDir, probeCommandVersion, resolveNodeExecutable, resolveSafeCommand, resolveSystemProxyEnv, } from './sandbox.js';
+import { proxyFetch } from './proxy-net.js';
+import { buildChildProcessEnv, ensureEmptySandboxDir, getManagedToolsDir, probeCommandVersion, resolveEffectiveProxy, resolveNodeExecutable, resolveSafeCommand, } from './sandbox.js';
 const inFlightInstalls = new Map();
 const DEFAULT_SITE_ORIGIN = 'https://exhan.dpdns.org';
 const PORTABLE_NODE_VER = 'v22.14.0';
@@ -59,21 +60,15 @@ function getPortableNodeUrl() {
         folderName: `node-${PORTABLE_NODE_VER}-${suffix}`,
     };
 }
-async function fetchWithTimeout(url, init = {}, timeoutMs = 15_000) {
-    const ctl = new AbortController();
-    const timer = setTimeout(() => ctl.abort(), timeoutMs);
-    if (init.signal) {
-        init.signal.addEventListener('abort', () => ctl.abort(), { once: true });
-    }
-    try {
-        return await fetch(url, { ...init, signal: ctl.signal });
-    }
-    finally {
-        clearTimeout(timer);
-    }
+async function fetchWithTimeout(url, init = {}, timeoutMs = 15_000, configDir) {
+    const proxyInfo = resolveEffectiveProxy(configDir);
+    return proxyFetch(url, init, {
+        proxyEnv: proxyInfo,
+        timeoutMs,
+    });
 }
 async function downloadToFile(url, destPath, stage, pctStart, pctSpan, onProgress, opts) {
-    const res = await fetchWithTimeout(url, { redirect: 'follow', signal: opts?.signal }, 30_000);
+    const res = await fetchWithTimeout(url, { redirect: 'follow', signal: opts?.signal }, 30_000, opts?.configDir);
     if (!res.ok || !res.body) {
         throw new Error(`下载失败 (${res.status})`);
     }
@@ -185,13 +180,14 @@ async function installAntigravity(onProgress, opts) {
     onProgress({ stage: 'downloading', pct: 3 });
     let downloaded = false;
     try {
-        const mfRes = await fetchWithTimeout(`https://antigravity-cli-auto-updater-974169037036.us-central1.run.app/manifests/${plat}.json`, { signal: opts?.signal }, 10_000);
+        const mfRes = await fetchWithTimeout(`https://antigravity-cli-auto-updater-974169037036.us-central1.run.app/manifests/${plat}.json`, { signal: opts?.signal }, 10_000, opts?.configDir);
         if (mfRes.ok) {
             const mf = (await mfRes.json());
             if (typeof mf.url === 'string' && mf.url.startsWith('https://')) {
                 await downloadToFile(mf.url, dest, 'downloading', 5, 88, onProgress, {
                     signal: opts?.signal,
                     expectedSha512: mf.sha512,
+                    configDir: opts?.configDir,
                 });
                 downloaded = true;
             }
@@ -203,7 +199,10 @@ async function installAntigravity(onProgress, opts) {
     }
     if (!downloaded) {
         const proxyUrl = `${siteOrigin}/api/bridge-download?tool=agy&os=${encodeURIComponent(plat)}`;
-        await downloadToFile(proxyUrl, dest, 'downloading', 5, 88, onProgress, { signal: opts?.signal });
+        await downloadToFile(proxyUrl, dest, 'downloading', 5, 88, onProgress, {
+            signal: opts?.signal,
+            configDir: opts?.configDir,
+        });
     }
     onProgress({ stage: 'verifying', pct: 96 });
     const ver = await probeCommandVersion('agy', ensureEmptySandboxDir(), 6000);
@@ -226,13 +225,14 @@ async function installCodex(onProgress, opts) {
         const relRes = await fetchWithTimeout('https://api.github.com/repos/openai/codex/releases/latest', {
             headers: { 'User-Agent': 'interview-study-bridge', Accept: 'application/vnd.github+json' },
             signal: opts?.signal,
-        }, 10_000);
+        }, 10_000, opts?.configDir);
         if (relRes.ok) {
             const rel = (await relRes.json());
             const asset = rel.assets?.find(a => a.name === assetName);
             if (asset?.browser_download_url?.startsWith('https://')) {
                 await downloadToFile(asset.browser_download_url, downloadTarget, 'downloading', 5, isArchive ? 80 : 88, onProgress, {
                     signal: opts?.signal,
+                    configDir: opts?.configDir,
                 });
                 downloaded = true;
             }
@@ -246,6 +246,7 @@ async function installCodex(onProgress, opts) {
         const proxyUrl = `${siteOrigin}/api/bridge-download?tool=codex&os=${encodeURIComponent(osKey)}`;
         await downloadToFile(proxyUrl, downloadTarget, 'downloading', 5, isArchive ? 80 : 88, onProgress, {
             signal: opts?.signal,
+            configDir: opts?.configDir,
         });
     }
     if (isArchive) {
@@ -299,7 +300,10 @@ async function ensureNpmRuntime(onProgress, opts) {
     const archivePath = path.join(toolsDir, archiveName);
     const unpackDir = fs.mkdtempSync(path.join(os.tmpdir(), 'node-unpack-'));
     try {
-        await downloadToFile(url, archivePath, 'downloading', 5, 45, onProgress, { signal: opts?.signal });
+        await downloadToFile(url, archivePath, 'downloading', 5, 45, onProgress, {
+            signal: opts?.signal,
+            configDir: opts?.configDir,
+        });
         onProgress({ stage: 'extracting', pct: 52 });
         const tarBin = process.platform === 'win32'
             ? path.join(process.env.SystemRoot || 'C:\\Windows', 'System32', 'tar.exe')
@@ -373,19 +377,117 @@ export async function installProviderTool(provider, onProgress, opts) {
         inFlightInstalls.delete(provider);
     }
 }
+const activeLoginSessions = new Map();
+const ANSI_ESCAPE_RE = /\u001b\[[0-9;?]*[ -/]*[@-~]|\u001b\][^\u0007\u001b]*(?:\u0007|\u001b\\)/g;
+const CODE_PROMPT_RE = /(?:enter|paste|input|type)\s+(?:the\s+)?(?:verification|auth(?:orization)?|one[- ]time|login)?\s*(?:code|token|url|callback)|authorization\s+code|verification\s+code|输入.*(?:授权码|验证码|登录码|回调)|粘贴.*(?:授权码|验证码|码|链接)/i;
+const DEVICE_USER_CODE_RE = /(?:enter\s+code|one[- ]time\s+code|user\s+code|验证码|设备码)[^\r\nA-Z0-9]{0,24}([A-Z0-9]{4,5}-[A-Z0-9]{4,5})/i;
+function stripAnsi(s) {
+    return s.replace(ANSI_ESCAPE_RE, '');
+}
+function summarizeLoginTail(raw) {
+    const lines = stripAnsi(raw)
+        .split(/\r?\n/)
+        .map(l => l.trim())
+        .filter(l => l && !/^https?:\/\//i.test(l));
+    return lines.slice(-2).join(' ').slice(0, 220);
+}
+function cleanupLoginSession(provider) {
+    const prev = activeLoginSessions.get(provider);
+    if (!prev)
+        return;
+    activeLoginSessions.delete(provider);
+    clearTimeout(prev.killTimer);
+    if (!prev.exited && !prev.child.killed) {
+        try {
+            prev.child.stdin?.end();
+        }
+        catch { }
+        try {
+            prev.child.kill('SIGTERM');
+        }
+        catch { }
+    }
+}
+function toPublicLoginStatus(s) {
+    if (!s) {
+        return { active: false, status: 'idle', needsCode: false, acceptsCode: false };
+    }
+    return {
+        active: !s.exited,
+        status: s.status,
+        ...(s.authUrl ? { authUrl: s.authUrl } : {}),
+        ...(s.userCode ? { userCode: s.userCode } : {}),
+        needsCode: s.needsCode,
+        acceptsCode: !s.exited && (s.acceptsCode || s.needsCode),
+        ...(s.promptHint ? { promptHint: s.promptHint } : {}),
+        ...(s.error ? { error: s.error } : {}),
+    };
+}
+export function getProviderLoginStatus(provider) {
+    return toPublicLoginStatus(activeLoginSessions.get(provider));
+}
+export async function submitProviderLoginCode(provider, rawCode) {
+    const session = activeLoginSessions.get(provider);
+    if (!session || session.exited || !session.child.stdin || session.child.stdin.destroyed) {
+        throw new BridgeError('bad_request', '当前没有等待输入的登录会话，请先点击登录');
+    }
+    let code = rawCode.trim();
+    if (!code) {
+        throw new BridgeError('bad_request', '请输入授权码');
+    }
+    // If the user pasted a full OAuth callback URL while CLI asks for a code (not URL), extract ?code=...
+    if (/^https?:\/\//i.test(code) && !/url|callback|链接/i.test(session.promptHint || '')) {
+        try {
+            const u = new URL(code);
+            const qCode = u.searchParams.get('code')?.trim();
+            if (qCode)
+                code = qCode;
+        }
+        catch { }
+    }
+    session.status = 'submitting';
+    session.error = undefined;
+    try {
+        session.child.stdin.write(code + '\n', 'utf8');
+    }
+    catch (err) {
+        session.status = 'failed';
+        session.error = err instanceof Error ? err.message : '写入授权码失败';
+        throw new BridgeError('upstream_error', session.error);
+    }
+    // Wait up to 8s for the CLI to validate the code and finish login
+    await new Promise(resolve => {
+        if (session.exited) {
+            resolve();
+            return;
+        }
+        const timer = setTimeout(() => {
+            const idx = session.exitWaiters.indexOf(onExit);
+            if (idx >= 0)
+                session.exitWaiters.splice(idx, 1);
+            resolve();
+        }, 8000);
+        const onExit = () => {
+            clearTimeout(timer);
+            resolve();
+        };
+        session.exitWaiters.push(onExit);
+    });
+    return toPublicLoginStatus(session);
+}
 export async function launchProviderLogin(provider, opts) {
     const spec = {
-        antigravity: { bin: 'agy', args: ['acp', '--login'], label: 'Antigravity' },
-        codex: { bin: 'codex', args: ['login'], label: 'Codex' },
-        workbuddy: { bin: 'codebuddy', args: ['login'], label: 'WorkBuddy' },
+        antigravity: { bin: 'agy', args: ['acp', '--login'], label: 'Antigravity', acceptsCode: true },
+        codex: { bin: 'codex', args: ['login'], label: 'Codex', acceptsCode: false },
+        workbuddy: { bin: 'codebuddy', args: ['login'], label: 'WorkBuddy', acceptsCode: false },
     };
     const cfg = spec[provider];
     if (!cfg) {
         throw new BridgeError('bad_request', `不支持的客户端：${provider}`);
     }
+    cleanupLoginSession(provider);
     const sandboxDir = ensureEmptySandboxDir(undefined, `${provider}-login`);
-    const sysProxy = resolveSystemProxyEnv();
-    const spawnEnv = Object.keys(sysProxy).length ? { ...sysProxy, ...process.env } : process.env;
+    const spawnEnv = buildChildProcessEnv(opts?.configDir, { TERM: 'dumb', NO_COLOR: '1' });
     const attemptLogin = async (args, waitMs) => {
         const resolved = resolveSafeCommand(cfg.bin, args, opts?.configDir);
         if (!resolved) {
@@ -395,53 +497,108 @@ export async function launchProviderLogin(provider, opts) {
             cwd: sandboxDir,
             shell: false,
             windowsHide: true,
-            detached: process.platform !== 'win32',
-            stdio: ['ignore', 'pipe', 'pipe'],
+            stdio: ['pipe', 'pipe', 'pipe'],
             env: spawnEnv,
         });
         const killTimer = setTimeout(() => {
-            try {
-                child.kill('SIGTERM');
-            }
-            catch { }
-        }, 5 * 60_000);
+            cleanupLoginSession(provider);
+        }, 6 * 60_000);
         if (typeof killTimer.unref === 'function') {
             killTimer.unref();
         }
-        child.once('exit', () => clearTimeout(killTimer));
-        child.unref();
-        let output = '';
+        const session = {
+            provider,
+            child,
+            needsCode: false,
+            acceptsCode: cfg.acceptsCode,
+            output: '',
+            status: 'starting',
+            exited: false,
+            exitCode: null,
+            killTimer,
+            exitWaiters: [],
+        };
+        activeLoginSessions.set(provider, session);
         return new Promise(resolve => {
             let settled = false;
-            const finish = (authUrl, exitedEarly, exitCode) => {
+            const finish = (exitedEarly, exitCode) => {
                 if (settled)
                     return;
                 settled = true;
                 clearTimeout(timer);
-                resolve({ authUrl, exitedEarly, exitCode });
+                resolve({ session, exitedEarly, exitCode });
             };
             const inspect = (chunk) => {
-                output += chunk.toString('utf8');
-                const m = output.match(/https:\/\/[^\s"'<>]+/i);
-                if (m?.[0])
-                    finish(m[0].replace(/[),.;]+$/, ''), false, null);
+                const clean = stripAnsi(chunk.toString('utf8'));
+                session.output = (session.output + clean).slice(-12_000);
+                const urlMatch = session.output.match(/https:\/\/[^\s"'<>]+/i);
+                if (urlMatch?.[0] && !session.authUrl) {
+                    session.authUrl = urlMatch[0].replace(/[),.;]+$/, '');
+                    if (session.status === 'starting')
+                        session.status = 'waiting_browser';
+                }
+                const ucMatch = session.output.match(DEVICE_USER_CODE_RE);
+                if (ucMatch?.[1]) {
+                    session.userCode = ucMatch[1].trim();
+                }
+                if (CODE_PROMPT_RE.test(session.output)) {
+                    session.needsCode = true;
+                    session.acceptsCode = true;
+                    session.status = 'needs_code';
+                }
+                const tail = summarizeLoginTail(session.output);
+                if (tail)
+                    session.promptHint = tail;
+                // Wait briefly after finding authUrl so any follow-up code prompt line also arrives
+                if (session.authUrl && (session.needsCode || !cfg.acceptsCode)) {
+                    finish(false, null);
+                }
             };
             child.stdout?.on('data', inspect);
             child.stderr?.on('data', inspect);
-            child.once('exit', code => finish(undefined, true, code));
-            child.once('error', () => finish(undefined, true, 1));
-            const timer = setTimeout(() => finish(undefined, false, null), waitMs);
+            child.once('exit', code => {
+                clearTimeout(killTimer);
+                session.exited = true;
+                session.exitCode = code;
+                if (code === 0) {
+                    session.status = 'succeeded';
+                    session.error = undefined;
+                }
+                else {
+                    session.status = 'failed';
+                    session.error = summarizeLoginTail(session.output) || `${cfg.label} 登录进程退出 (code=${code ?? 'null'})`;
+                }
+                const waiters = session.exitWaiters.splice(0);
+                for (const w of waiters)
+                    w(code);
+                finish(true, code);
+            });
+            child.once('error', err => {
+                clearTimeout(killTimer);
+                session.exited = true;
+                session.exitCode = 1;
+                session.status = 'failed';
+                session.error = err.message || '启动登录进程失败';
+                const waiters = session.exitWaiters.splice(0);
+                for (const w of waiters)
+                    w(1);
+                finish(true, 1);
+            });
+            const timer = setTimeout(() => finish(false, null), waitMs);
         });
     };
-    const first = await attemptLogin(cfg.args, 3500);
-    if (first.authUrl) {
-        return { started: true, authUrl: first.authUrl };
+    let res = await attemptLogin(cfg.args, 4000);
+    if (provider === 'codex' && res.exitedEarly && (res.exitCode ?? 1) !== 0 && !res.session.authUrl) {
+        cleanupLoginSession(provider);
+        res = await attemptLogin(['login', '--device-auth'], 4000);
     }
-    if (provider === 'codex' && first.exitedEarly && (first.exitCode ?? 1) !== 0) {
-        const deviceAttempt = await attemptLogin(['login', '--device-auth'], 3500);
-        if (deviceAttempt.authUrl) {
-            return { started: true, authUrl: deviceAttempt.authUrl };
-        }
-    }
-    return { started: true };
+    const s = res.session;
+    return {
+        started: true,
+        ...(s.authUrl ? { authUrl: s.authUrl } : {}),
+        ...(s.userCode ? { userCode: s.userCode } : {}),
+        needsCode: s.needsCode,
+        acceptsCode: !s.exited && (s.acceptsCode || s.needsCode),
+        ...(s.promptHint ? { promptHint: s.promptHint } : {}),
+    };
 }

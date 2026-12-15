@@ -1,6 +1,6 @@
 import { BRIDGE_VERSION } from '../config.js';
 import { JsonRpcError, JsonRpcStdioClient } from '../jsonrpc-stdio.js';
-import { ensureEmptySandboxDir, killChildProcess, probeCommandVersion, resolveSafeCommand, spawnSafeProcess, } from '../sandbox.js';
+import { ensureEmptySandboxDir, killChildProcess, probeCommandVersion, resolveEffectiveProxy, resolveSafeCommand, spawnSafeProcess, } from '../sandbox.js';
 import { BridgeError, } from './types.js';
 const AUTH_ERR_RE = /auth|login|unauth|credential|not\s*logged|sign[\s-]*in|api\s*key|未登录|未授权|鉴权/i;
 const IMAGE_DATA_URL_RE = /^data:image\/(?:png|jpeg|webp|gif);base64,[A-Za-z0-9+/=]+$/;
@@ -150,6 +150,7 @@ function buildCodexInputItems(messages, prependedSystem) {
     return items;
 }
 export class CodexAppServerDriver {
+    configDir;
     id = 'codex';
     name = 'OpenAI Codex';
     child = null;
@@ -160,8 +161,12 @@ export class CodexAppServerDriver {
     sandboxDir;
     binaryPath;
     cachedVersion;
+    activeProxyFingerprint = '';
     turnListeners = new Set();
     turnLock = Promise.resolve();
+    constructor(configDir) {
+        this.configDir = configDir;
+    }
     resolveBin() {
         return process.env.CODEX_BIN?.trim() || 'codex';
     }
@@ -179,7 +184,8 @@ export class CodexAppServerDriver {
         });
     }
     async ensureConnected() {
-        if (this.rpc && !this.rpc.isClosed() && this.discovery && this.sandboxDir) {
+        const curProxyFp = resolveEffectiveProxy(this.configDir).fingerprint;
+        if (this.rpc && !this.rpc.isClosed() && this.discovery && this.sandboxDir && this.activeProxyFingerprint === curProxyFp) {
             return { rpc: this.rpc, discovery: this.discovery, sandboxDir: this.sandboxDir };
         }
         if (this.connectingPromise) {
@@ -194,7 +200,7 @@ export class CodexAppServerDriver {
             const sandboxDir = ensureEmptySandboxDir(undefined, 'codex');
             this.sandboxDir = sandboxDir;
             const binName = this.resolveBin();
-            const resolved = resolveSafeCommand(binName, ['app-server']);
+            const resolved = resolveSafeCommand(binName, ['app-server'], this.configDir);
             if (!resolved) {
                 throw new BridgeError('missing_binary', '未检测到 OpenAI Codex CLI（npm i -g @openai/codex）');
             }
@@ -208,7 +214,8 @@ export class CodexAppServerDriver {
                     return ver;
                 })
                     .catch(() => null);
-            const child = spawnSafeProcess(resolved, sandboxDir);
+            this.activeProxyFingerprint = resolveEffectiveProxy(this.configDir).fingerprint;
+            const child = spawnSafeProcess(resolved, sandboxDir, undefined, this.configDir);
             const rpc = new JsonRpcStdioClient(child);
             this.child = child;
             this.rpc = rpc;

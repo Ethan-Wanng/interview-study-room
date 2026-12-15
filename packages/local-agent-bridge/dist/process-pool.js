@@ -7,11 +7,11 @@ export class DriverProcessPool {
     drivers = new Map();
     lastUsedAt = new Map();
     sweepTimer = null;
-    constructor(drivers) {
+    constructor(drivers, configDir) {
         const list = drivers ?? [
-            createAntigravityDriver(),
-            new CodexAppServerDriver(),
-            createWorkBuddyDriver(),
+            createAntigravityDriver(configDir),
+            new CodexAppServerDriver(configDir),
+            createWorkBuddyDriver(configDir),
         ];
         for (const d of list) {
             this.drivers.set(d.id, d);
@@ -55,7 +55,7 @@ export class DriverProcessPool {
                                 models: [],
                                 errorMessage: `${d.name} 探测超时，请点刷新重试`,
                             });
-                        }, 10_000);
+                        }, 15_000);
                     }),
                 ]);
             }

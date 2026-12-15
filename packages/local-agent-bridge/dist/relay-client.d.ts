@@ -15,18 +15,21 @@ export type RelayConnectOpts = {
 };
 export declare class BridgeRelayClient {
     private readonly pool;
+    private readonly configDir?;
     private ws;
     private cfg;
     private stopped;
     private connected;
     private lastError;
+    private lastActivityAt;
     private backoffMs;
     private reconnectTimer;
     private heartbeatTimer;
     private activeStreams;
-    constructor(pool: DriverProcessPool);
+    constructor(pool: DriverProcessPool, configDir?: string | undefined);
     getStatus(): RelayStatus;
-    connect(opts: RelayConnectOpts): void;
+    connect(opts: RelayConnectOpts, forceReconnect?: boolean): void;
+    reconnectIfConfigured(): void;
     disconnect(): void;
     private abortAllStreams;
     private stopHeartbeat;
