@@ -20,7 +20,7 @@ for (const file of ['package.json', 'tsconfig.json', 'README.md']) {
   }
 }
 
-for (const dir of ['src', 'bin', 'tests']) {
+for (const dir of ['src', 'bin', 'dist', 'tests']) {
   const from = path.join(srcRoot, dir);
   if (fs.existsSync(from)) {
     fs.cpSync(from, path.join(destRoot, dir), { recursive: true, force: true });

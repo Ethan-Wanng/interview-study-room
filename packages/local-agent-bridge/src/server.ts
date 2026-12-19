@@ -15,6 +15,7 @@ import { DriverProcessPool } from './process-pool.js';
 import { BridgeRelayClient, parseStreamMessages } from './relay-client.js';
 import { invalidateProxyCache, resolveEffectiveProxy } from './sandbox.js';
 import {
+  cleanupAllLoginSessions,
   getProviderLoginStatus,
   installProviderTool,
   launchProviderLogin,
@@ -322,11 +323,17 @@ export async function startBridgeServer(opts: BridgeServerOptions): Promise<{
         try {
           const body = (await readJsonBody(req)) as Record<string, unknown>;
           const providerRaw = typeof body.provider === 'string' ? body.provider.trim().toLowerCase() : '';
+          const methodRaw = typeof body.method === 'string' ? body.method.trim() : '';
+          const openBrowser = body.openBrowser === false ? false : undefined;
           if (!pool.hasProvider(providerRaw)) {
             writeJson(res, 400, { error: 'bad_request', message: `不支持的客户端：${providerRaw || '(空)'}` }, corsHeaders);
             return;
           }
-          const result = await launchProviderLogin(providerRaw as LocalProviderId, { configDir: opts.configDir });
+          const result = await launchProviderLogin(providerRaw as LocalProviderId, {
+            configDir: opts.configDir,
+            ...(methodRaw ? { authMethod: methodRaw } : {}),
+            ...(openBrowser === false ? { openBrowser: false } : {}),
+          });
           writeJson(res, 200, { ok: true, ...result }, corsHeaders);
         } catch (err) {
           const status = err instanceof BridgeError && err.code === 'missing_binary' ? 404 : 400;
@@ -507,6 +514,7 @@ export async function startBridgeServer(opts: BridgeServerOptions): Promise<{
 
   const close = async () => {
     relayClient.disconnect();
+    cleanupAllLoginSessions();
     await new Promise<void>(resolve => {
       server.close(() => resolve());
     });

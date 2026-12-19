@@ -207,7 +207,7 @@ export class CodexAppServerDriver {
             this.binaryPath = resolved.displayPath;
             const verPromise = this.cachedVersion
                 ? Promise.resolve(null)
-                : probeCommandVersion(binName, sandboxDir, 2500)
+                : probeCommandVersion(binName, sandboxDir, 2500, this.configDir)
                     .then(ver => {
                     if (ver?.version)
                         this.cachedVersion = ver.version;

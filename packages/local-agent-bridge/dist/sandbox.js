@@ -7,6 +7,27 @@ import { readStoredBridgeProxyUrl, resolveBridgeConfigDir } from './config.js';
 export const SANDBOX_DIR_NAME = 'interview-study-empty-sandbox';
 const SAFE_CMD_ARG_RE = /^[A-Za-z0-9_.:@\/\\=-]+$/;
 const NPM_CMD_JS_RE = /["']?(?:%~dp0|%dp0%)[\\/]([^"'\r\n]+\.(?:mjs|cjs|js))["']?/gi;
+const NPM_CMD_EXEC_RE = /["']?(?:%_prog%|node(?:\.exe)?)["']?\s+["']?(?:%~dp0|%dp0%)[\\/]([^"'\r\n]+)["']?/gi;
+const NODE_SHEBANG_RE = /^#!.*\bnode(?:\.exe)?\b/i;
+function isNodeScriptFile(filePath) {
+    try {
+        const fd = fs.openSync(filePath, 'r');
+        try {
+            const buf = Buffer.alloc(160);
+            const read = fs.readSync(fd, buf, 0, buf.length, 0);
+            if (read <= 0)
+                return false;
+            const firstLine = buf.subarray(0, read).toString('utf8').split(/\r?\n/, 1)[0] || '';
+            return NODE_SHEBANG_RE.test(firstLine);
+        }
+        finally {
+            fs.closeSync(fd);
+        }
+    }
+    catch {
+        return false;
+    }
+}
 export function isSeaRuntime() {
     try {
         return typeof nodeSea.isSea === 'function' && nodeSea.isSea();
@@ -315,12 +336,38 @@ export function buildChildProcessEnv(configDir, extraEnv) {
 }
 function resolveCmdShimTarget(cmdPath) {
     try {
-        const content = fs.readFileSync(cmdPath, 'utf8');
         const dir = path.dirname(cmdPath);
-        const matches = [...content.matchAll(NPM_CMD_JS_RE)];
-        for (const m of matches) {
-            const rel = m[1];
+        const base = path.basename(cmdPath).toLowerCase();
+        // npm.cmd/npx.cmd declare helper scripts (e.g. npm-prefix.js) before npm-cli.js/npx-cli.js.
+        if (base === 'npm.cmd' || base === 'npm.bat') {
+            const npmCli = path.resolve(dir, 'node_modules', 'npm', 'bin', 'npm-cli.js');
+            if (fs.existsSync(npmCli) && fs.statSync(npmCli).isFile())
+                return npmCli;
+        }
+        else if (base === 'npx.cmd' || base === 'npx.bat') {
+            const npxCli = path.resolve(dir, 'node_modules', 'npm', 'bin', 'npx-cli.js');
+            if (fs.existsSync(npxCli) && fs.statSync(npxCli).isFile())
+                return npxCli;
+        }
+        const content = fs.readFileSync(cmdPath, 'utf8');
+        // Prefer the actual invocation line (supports extensionless Node scripts like bin/codebuddy).
+        const execMatches = [...content.matchAll(NPM_CMD_EXEC_RE)];
+        for (let i = execMatches.length - 1; i >= 0; i--) {
+            const rel = execMatches[i]?.[1]?.trim();
             if (!rel)
+                continue;
+            const full = path.resolve(dir, rel);
+            if (!fs.existsSync(full) || !fs.statSync(full).isFile())
+                continue;
+            if (/\.(?:mjs|cjs|js)$/i.test(full) || isNodeScriptFile(full)) {
+                return full;
+            }
+        }
+        // Fallback: match .js/.mjs/.cjs references from bottom up and skip helper scripts like npm-prefix.js.
+        const matches = [...content.matchAll(NPM_CMD_JS_RE)];
+        for (let i = matches.length - 1; i >= 0; i--) {
+            const rel = matches[i]?.[1]?.trim();
+            if (!rel || /(?:^|[\\/])npm-prefix\.js$/i.test(rel))
                 continue;
             const full = path.resolve(dir, rel);
             if (fs.existsSync(full) && fs.statSync(full).isFile()) {
@@ -389,14 +436,19 @@ function getManagedAndVendorCandidates(binName, configDir) {
     }
     else if (lower === 'codebuddy') {
         if (process.platform === 'win32') {
+            pushIfFile(path.join(toolsDir, 'codebuddy', 'node_modules', '@tencent-ai', 'codebuddy-code', 'bin', 'codebuddy'));
             pushIfFile(path.join(toolsDir, 'codebuddy', 'node_modules', '.bin', 'codebuddy.cmd'));
             pushIfFile(path.join(toolsDir, 'codebuddy', 'node_modules', '.bin', 'codebuddy.exe'));
+            pushIfFile(path.join(toolsDir, 'codebuddy', 'codebuddy.cmd'));
             const appData = process.env.APPDATA?.trim();
-            if (appData)
+            if (appData) {
+                pushIfFile(path.join(appData, 'npm', 'node_modules', '@tencent-ai', 'codebuddy-code', 'bin', 'codebuddy'));
                 pushIfFile(path.join(appData, 'npm', 'codebuddy.cmd'));
+            }
         }
         else {
             pushIfFile(path.join(toolsDir, 'codebuddy', 'node_modules', '.bin', 'codebuddy'));
+            pushIfFile(path.join(toolsDir, 'codebuddy', 'node_modules', '@tencent-ai', 'codebuddy-code', 'bin', 'codebuddy'));
             pushIfFile(path.join(os.homedir(), '.npm-global', 'bin', 'codebuddy'));
             pushIfFile('/opt/homebrew/bin/codebuddy');
             pushIfFile('/usr/local/bin/codebuddy');
@@ -478,16 +530,16 @@ export function resolveSafeCommand(binNameOrPath, args, configDir) {
     const candidates = findExecutableCandidates(binNameOrPath, configDir);
     if (!candidates.length)
         return null;
-    // Prefer .exe on Windows, then script entrypoints (.js/.mjs/.cjs), then .cmd shims
+    // Prefer .exe on Windows, then script entrypoints (.js/.mjs/.cjs or node-shebang), then .cmd shims
     let picked = candidates[0];
     if (process.platform === 'win32') {
         const exe = candidates.find(c => /\.exe$/i.test(c));
-        const script = candidates.find(c => /\.(?:mjs|cjs|js)$/i.test(c));
+        const script = candidates.find(c => /\.(?:mjs|cjs|js)$/i.test(c) || (!path.extname(c) && isNodeScriptFile(c)));
         const cmd = candidates.find(c => /\.(?:cmd|bat)$/i.test(c));
         picked = exe || script || cmd || candidates[0];
     }
     const lower = picked.toLowerCase();
-    if (lower.endsWith('.js') || lower.endsWith('.mjs') || lower.endsWith('.cjs')) {
+    if (lower.endsWith('.js') || lower.endsWith('.mjs') || lower.endsWith('.cjs') || (!path.extname(picked) && isNodeScriptFile(picked))) {
         const nodeExe = resolveNodeExecutable(configDir);
         if (!nodeExe)
             return null;
@@ -535,16 +587,26 @@ export function spawnSafeProcess(resolved, sandboxCwd, extraEnv, configDir) {
         env: buildChildProcessEnv(configDir, extraEnv),
     });
 }
-export async function probeCommandVersion(binNameOrPath, sandboxCwd, timeoutMs = 5000) {
-    const resolved = resolveSafeCommand(binNameOrPath, ['--version']);
+export async function probeCommandVersion(binNameOrPath, sandboxCwd, timeoutMs = 5000, configDir) {
+    const resolved = resolveSafeCommand(binNameOrPath, ['--version'], configDir);
     if (!resolved)
         return null;
+    const childEnv = buildChildProcessEnv(configDir);
+    const cmdDir = path.dirname(resolved.command);
+    if (cmdDir) {
+        const pathKey = Object.keys(childEnv).find(k => k.toLowerCase() === 'path') || 'PATH';
+        const curPath = childEnv[pathKey] || '';
+        if (!curPath.toLowerCase().includes(cmdDir.toLowerCase())) {
+            childEnv[pathKey] = curPath ? `${cmdDir}${path.delimiter}${curPath}` : cmdDir;
+        }
+    }
     return new Promise(resolve => {
         execFile(resolved.command, resolved.args, {
             cwd: sandboxCwd,
             timeout: timeoutMs,
             windowsHide: true,
             encoding: 'utf8',
+            env: childEnv,
         }, (err, stdout, stderr) => {
             if (err && !stdout && !stderr) {
                 resolve({ binaryPath: resolved.displayPath });
@@ -562,23 +624,27 @@ export async function probeCommandVersion(binNameOrPath, sandboxCwd, timeoutMs =
     });
 }
 export function killChildProcess(child) {
-    if (!child || child.killed)
+    if (!child)
         return;
     try {
-        child.stdin.end();
+        child.stdin?.end();
     }
     catch { }
-    try {
-        child.kill('SIGTERM');
-    }
-    catch { }
-    if (process.platform === 'win32' && child.pid) {
+    if (process.platform === 'win32' && child.pid && child.exitCode === null) {
         try {
+            // Kill the full process tree BEFORE killing the parent handle,
+            // otherwise Windows cannot walk children of an already-terminated shim/wrapper PID.
             spawnSync('taskkill', ['/pid', String(child.pid), '/t', '/f'], {
                 stdio: 'ignore',
                 windowsHide: true,
                 timeout: 3000,
             });
+        }
+        catch { }
+    }
+    if (!child.killed && child.exitCode === null) {
+        try {
+            child.kill('SIGTERM');
         }
         catch { }
     }

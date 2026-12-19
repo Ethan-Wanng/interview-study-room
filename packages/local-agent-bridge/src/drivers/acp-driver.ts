@@ -223,6 +223,7 @@ export class AcpStdioDriver implements LocalAgentDriver {
  private binaryPath: string | undefined;
  private cachedVersion: string | undefined;
  private activeProxyFingerprint = '';
+ private connectEpoch = 0;
  private sessionListeners = new Map<string, (update: Record<string, unknown>) => void>();
  private webSearchSessions = new Set<string>();
  private sessionActivity = new Map<string, () => void>();
@@ -257,6 +258,7 @@ export class AcpStdioDriver implements LocalAgentDriver {
 
   this.connectingPromise = (async () => {
    await this.dispose();
+   const epoch = this.connectEpoch;
    const sandboxDir = ensureEmptySandboxDir(undefined, this.id);
    this.sandboxDir = sandboxDir;
    const binName = this.resolveBin();
@@ -268,15 +270,23 @@ export class AcpStdioDriver implements LocalAgentDriver {
 
    const verPromise = this.cachedVersion
     ? Promise.resolve(null)
-    : probeCommandVersion(binName, sandboxDir, 3000)
+    : probeCommandVersion(binName, sandboxDir, 5000, this.cfg.configDir)
        .then(ver => {
         if (ver?.version) this.cachedVersion = ver.version;
         return ver;
        })
        .catch(() => null);
 
+   if (epoch !== this.connectEpoch) {
+    throw new BridgeError('aborted', `${this.name} 连接已重置`);
+   }
+
    this.activeProxyFingerprint = resolveEffectiveProxy(this.cfg.configDir).fingerprint;
    const child = spawnSafeProcess(resolved, sandboxDir, undefined, this.cfg.configDir);
+   if (epoch !== this.connectEpoch) {
+    killChildProcess(child);
+    throw new BridgeError('aborted', `${this.name} 连接已重置`);
+   }
    const rpc = new JsonRpcStdioClient(child);
    this.child = child;
    this.rpc = rpc;
@@ -350,6 +360,10 @@ export class AcpStdioDriver implements LocalAgentDriver {
      20_000,
     )) as Record<string, unknown>;
     await verPromise;
+    if (epoch !== this.connectEpoch) {
+     killChildProcess(child);
+     throw new BridgeError('aborted', `${this.name} 连接已重置`);
+    }
 
     // Fast time-bounded per-model thinking discovery (capped at 2s total so detectAll never stalls on slow CLIs).
     const disc = extractAcpModels(probeSession, this.cfg.fallbackModelLabel);
@@ -673,6 +687,7 @@ export class AcpStdioDriver implements LocalAgentDriver {
  }
 
  async dispose(): Promise<void> {
+  this.connectEpoch += 1;
   const child = this.child;
   this.child = null;
   this.rpc = null;
@@ -707,7 +722,7 @@ export function createWorkBuddyDriver(configDir?: string): LocalAgentDriver {
   defaultBin: 'codebuddy',
   spawnArgs: ['--acp'],
   installHint: 'npm i -g @tencent-ai/codebuddy-code',
-  loginHint: 'codebuddy login',
+  loginHint: 'codebuddy (/login)',
   fallbackModelLabel: 'WorkBuddy 默认模型',
   configDir,
  });

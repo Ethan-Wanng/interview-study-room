@@ -11,7 +11,7 @@ Requires **Node.js >= 20**.
 1. Sign in to at least one supported official CLI on your machine:
    - **Antigravity**: `agy acp --login`
    - **Codex**: `codex login`
-   - **WorkBuddy**: `npm i -g @tencent-ai/codebuddy-code` then `codebuddy login`
+   - **WorkBuddy**: `npm i -g @tencent-ai/codebuddy-code` then run `codebuddy` and enter `/login`
 
 2. Start the local bridge in a terminal:
 

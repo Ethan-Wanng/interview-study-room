@@ -4,7 +4,7 @@ import { BridgeError } from './drivers/types.js';
 import { DriverProcessPool } from './process-pool.js';
 import { BridgeRelayClient, parseStreamMessages } from './relay-client.js';
 import { invalidateProxyCache, resolveEffectiveProxy } from './sandbox.js';
-import { getProviderLoginStatus, installProviderTool, launchProviderLogin, submitProviderLoginCode, } from './tool-installer.js';
+import { cleanupAllLoginSessions, getProviderLoginStatus, installProviderTool, launchProviderLogin, submitProviderLoginCode, } from './tool-installer.js';
 const MAX_BODY_BYTES = 8 * 1024 * 1024;
 function writeJson(res, status, payload, corsHeaders) {
     const body = JSON.stringify(payload);
@@ -243,11 +243,17 @@ export async function startBridgeServer(opts) {
                 try {
                     const body = (await readJsonBody(req));
                     const providerRaw = typeof body.provider === 'string' ? body.provider.trim().toLowerCase() : '';
+                    const methodRaw = typeof body.method === 'string' ? body.method.trim() : '';
+                    const openBrowser = body.openBrowser === false ? false : undefined;
                     if (!pool.hasProvider(providerRaw)) {
                         writeJson(res, 400, { error: 'bad_request', message: `不支持的客户端：${providerRaw || '(空)'}` }, corsHeaders);
                         return;
                     }
-                    const result = await launchProviderLogin(providerRaw, { configDir: opts.configDir });
+                    const result = await launchProviderLogin(providerRaw, {
+                        configDir: opts.configDir,
+                        ...(methodRaw ? { authMethod: methodRaw } : {}),
+                        ...(openBrowser === false ? { openBrowser: false } : {}),
+                    });
                     writeJson(res, 200, { ok: true, ...result }, corsHeaders);
                 }
                 catch (err) {
@@ -408,6 +414,7 @@ export async function startBridgeServer(opts) {
     }
     const close = async () => {
         relayClient.disconnect();
+        cleanupAllLoginSessions();
         await new Promise(resolve => {
             server.close(() => resolve());
         });

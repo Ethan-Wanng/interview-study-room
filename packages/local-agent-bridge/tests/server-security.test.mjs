@@ -188,6 +188,47 @@ test('bridge config generation, sandbox cleanup, managed tools, and cmd shim res
       assert.equal(resolved.viaCmd, false);
       assert.equal(resolved.command, process.execPath);
       assert.deepEqual(resolved.args, [targetJs, 'app-server']);
+
+      // npm.cmd must resolve to npm-cli.js, NEVER helper npm-prefix.js
+      const fakeNpmBinDir = path.join(shimDir, 'node_modules', 'npm', 'bin');
+      fs.mkdirSync(fakeNpmBinDir, { recursive: true });
+      const fakePrefixJs = path.join(fakeNpmBinDir, 'npm-prefix.js');
+      const fakeCliJs = path.join(fakeNpmBinDir, 'npm-cli.js');
+      fs.writeFileSync(fakePrefixJs, 'console.log("prefix")');
+      fs.writeFileSync(fakeCliJs, 'console.log("cli")');
+      const fakeNpmCmd = path.join(shimDir, 'npm.cmd');
+      fs.writeFileSync(
+        fakeNpmCmd,
+        '@ECHO OFF\r\nSET "NPM_PREFIX_JS=%~dp0\\node_modules\\npm\\bin\\npm-prefix.js"\r\nSET "NPM_CLI_JS=%~dp0\\node_modules\\npm\\bin\\npm-cli.js"\r\n"%NODE_EXE%" "%NPM_CLI_JS%" %*\r\n',
+      );
+      const resolvedNpm = resolveSafeCommand(fakeNpmCmd, ['install'], tmpHome);
+      assert.ok(resolvedNpm);
+      assert.equal(resolvedNpm.viaCmd, false);
+      assert.equal(resolvedNpm.args[0], fakeCliJs);
+
+      // Extensionless node-shebang shim (like @tencent-ai/codebuddy-code's bin/codebuddy)
+      const cbPkgBinDir = path.join(tmpHome, 'tools', 'codebuddy', 'node_modules', '@tencent-ai', 'codebuddy-code', 'bin');
+      const cbDotBinDir = path.join(tmpHome, 'tools', 'codebuddy', 'node_modules', '.bin');
+      fs.mkdirSync(cbPkgBinDir, { recursive: true });
+      fs.mkdirSync(cbDotBinDir, { recursive: true });
+      const cbScript = path.join(cbPkgBinDir, 'codebuddy');
+      fs.writeFileSync(cbScript, '#!/usr/bin/env node\nconsole.log("2.0.0")\n');
+      const cbCmd = path.join(cbDotBinDir, 'codebuddy.cmd');
+      fs.writeFileSync(
+        cbCmd,
+        '@ECHO off\r\nendLocal & "%_prog%"  "%dp0%\\..\\@tencent-ai\\codebuddy-code\\bin\\codebuddy" %*\r\n',
+      );
+      const resolvedCbCmd = resolveSafeCommand(cbCmd, ['--acp'], tmpHome);
+      assert.ok(resolvedCbCmd);
+      assert.equal(resolvedCbCmd.viaCmd, false);
+      assert.equal(resolvedCbCmd.command, process.execPath);
+      assert.deepEqual(resolvedCbCmd.args, [cbScript, '--acp']);
+
+      const resolvedCbManaged = resolveSafeCommand('codebuddy', ['--version'], tmpHome);
+      assert.ok(resolvedCbManaged);
+      assert.equal(resolvedCbManaged.viaCmd, false);
+      assert.equal(resolvedCbManaged.command, process.execPath);
+      assert.deepEqual(resolvedCbManaged.args, [cbScript, '--version']);
     }
   } finally {
     fs.rmSync(tmpHome, { recursive: true, force: true });

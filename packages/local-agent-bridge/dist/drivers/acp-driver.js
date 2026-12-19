@@ -178,6 +178,7 @@ export class AcpStdioDriver {
     binaryPath;
     cachedVersion;
     activeProxyFingerprint = '';
+    connectEpoch = 0;
     sessionListeners = new Map();
     webSearchSessions = new Set();
     sessionActivity = new Map();
@@ -209,6 +210,7 @@ export class AcpStdioDriver {
         }
         this.connectingPromise = (async () => {
             await this.dispose();
+            const epoch = this.connectEpoch;
             const sandboxDir = ensureEmptySandboxDir(undefined, this.id);
             this.sandboxDir = sandboxDir;
             const binName = this.resolveBin();
@@ -219,15 +221,22 @@ export class AcpStdioDriver {
             this.binaryPath = resolved.displayPath;
             const verPromise = this.cachedVersion
                 ? Promise.resolve(null)
-                : probeCommandVersion(binName, sandboxDir, 3000)
+                : probeCommandVersion(binName, sandboxDir, 5000, this.cfg.configDir)
                     .then(ver => {
                     if (ver?.version)
                         this.cachedVersion = ver.version;
                     return ver;
                 })
                     .catch(() => null);
+            if (epoch !== this.connectEpoch) {
+                throw new BridgeError('aborted', `${this.name} 连接已重置`);
+            }
             this.activeProxyFingerprint = resolveEffectiveProxy(this.cfg.configDir).fingerprint;
             const child = spawnSafeProcess(resolved, sandboxDir, undefined, this.cfg.configDir);
+            if (epoch !== this.connectEpoch) {
+                killChildProcess(child);
+                throw new BridgeError('aborted', `${this.name} 连接已重置`);
+            }
             const rpc = new JsonRpcStdioClient(child);
             this.child = child;
             this.rpc = rpc;
@@ -288,6 +297,10 @@ export class AcpStdioDriver {
                     mcpServers: [],
                 }, 20_000));
                 await verPromise;
+                if (epoch !== this.connectEpoch) {
+                    killChildProcess(child);
+                    throw new BridgeError('aborted', `${this.name} 连接已重置`);
+                }
                 // Fast time-bounded per-model thinking discovery (capped at 2s total so detectAll never stalls on slow CLIs).
                 const disc = extractAcpModels(probeSession, this.cfg.fallbackModelLabel);
                 const probeSid = typeof probeSession.sessionId === 'string' ? probeSession.sessionId : '';
@@ -594,6 +607,7 @@ export class AcpStdioDriver {
         return next;
     }
     async dispose() {
+        this.connectEpoch += 1;
         const child = this.child;
         this.child = null;
         this.rpc = null;
@@ -626,7 +640,7 @@ export function createWorkBuddyDriver(configDir) {
         defaultBin: 'codebuddy',
         spawnArgs: ['--acp'],
         installHint: 'npm i -g @tencent-ai/codebuddy-code',
-        loginHint: 'codebuddy login',
+        loginHint: 'codebuddy (/login)',
         fallbackModelLabel: 'WorkBuddy 默认模型',
         configDir,
     });

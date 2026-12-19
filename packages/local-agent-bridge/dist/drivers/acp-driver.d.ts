@@ -22,6 +22,7 @@ export declare class AcpStdioDriver implements LocalAgentDriver {
     private binaryPath;
     private cachedVersion;
     private activeProxyFingerprint;
+    private connectEpoch;
     private sessionListeners;
     private webSearchSessions;
     private sessionActivity;

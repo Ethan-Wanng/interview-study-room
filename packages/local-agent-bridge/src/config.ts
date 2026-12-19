@@ -4,7 +4,7 @@ import os from 'node:os';
 import path from 'node:path';
 
 export const BRIDGE_NAME = 'interview-study-bridge';
-export const BRIDGE_VERSION = '1.0.8';
+export const BRIDGE_VERSION = '1.0.9';
 export const DEFAULT_BRIDGE_PORT = 43180;
 
 export const DEFAULT_ALLOWED_ORIGINS = [

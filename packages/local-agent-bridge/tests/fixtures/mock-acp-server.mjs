@@ -59,8 +59,36 @@ rl.on('line', line => {
   send({
    jsonrpc: '2.0',
    id: msg.id,
-   result: { protocolVersion: 1, capabilities: {} },
+   result: {
+    protocolVersion: 1,
+    capabilities: {},
+    authMethods: [
+     { id: 'internal', name: 'Login with WeChat', description: null },
+     { id: 'external', name: 'Login with Google/Github', description: null },
+    ],
+   },
   });
+  return;
+ }
+
+ if (msg.method === 'authenticate') {
+  const methodId = msg.params?.methodId || 'internal';
+  const authUrl =
+   methodId === 'external'
+    ? 'https://www.codebuddy.ai/login?platform=CLI&state=mock-external'
+    : 'https://copilot.tencent.com/login?platform=CLI&state=mock-internal';
+  send({
+   jsonrpc: '2.0',
+   method: '_codebuddy.ai/authUrl',
+   params: { authUrl, provider: methodId },
+  });
+  setTimeout(() => {
+   send({
+    jsonrpc: '2.0',
+    id: msg.id,
+    result: { _meta: { 'codebuddy.ai/userinfo': { userId: 'u-mock', userName: 'MockUser' } } },
+   });
+  }, 120);
   return;
  }
 

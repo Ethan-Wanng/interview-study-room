@@ -1,4 +1,4 @@
-import { type ChildProcessWithoutNullStreams } from 'node:child_process';
+import { type ChildProcess, type ChildProcessWithoutNullStreams } from 'node:child_process';
 export declare const SANDBOX_DIR_NAME = "interview-study-empty-sandbox";
 export type ResolvedCommand = {
     command: string;
@@ -36,8 +36,8 @@ export declare function buildChildProcessEnv(configDir?: string, extraEnv?: Reco
 export declare function resolveNodeExecutable(configDir?: string): string | null;
 export declare function resolveSafeCommand(binNameOrPath: string, args: string[], configDir?: string): ResolvedCommand | null;
 export declare function spawnSafeProcess(resolved: ResolvedCommand, sandboxCwd: string, extraEnv?: Record<string, string>, configDir?: string): ChildProcessWithoutNullStreams;
-export declare function probeCommandVersion(binNameOrPath: string, sandboxCwd: string, timeoutMs?: number): Promise<{
+export declare function probeCommandVersion(binNameOrPath: string, sandboxCwd: string, timeoutMs?: number, configDir?: string): Promise<{
     binaryPath: string;
     version?: string;
 } | null>;
-export declare function killChildProcess(child: ChildProcessWithoutNullStreams | null | undefined): void;
+export declare function killChildProcess(child: ChildProcess | null | undefined): void;

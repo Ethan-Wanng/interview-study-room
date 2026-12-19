@@ -1,14 +1,18 @@
-import { execFile, spawn, type ChildProcess } from 'node:child_process';
+import { execFile, spawn, type ChildProcess, type ChildProcessWithoutNullStreams } from 'node:child_process';
 import crypto from 'node:crypto';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
+import { BRIDGE_VERSION } from './config.js';
+import { openUrlInDefaultBrowser } from './daemon.js';
 import { BridgeError, type LocalProviderId } from './drivers/types.js';
+import { JsonRpcStdioClient } from './jsonrpc-stdio.js';
 import { proxyFetch } from './proxy-net.js';
 import {
   buildChildProcessEnv,
   ensureEmptySandboxDir,
   getManagedToolsDir,
+  killChildProcess,
   probeCommandVersion,
   resolveEffectiveProxy,
   resolveNodeExecutable,
@@ -172,12 +176,18 @@ async function downloadToFile(
   }
 }
 
-function runExec(cmd: string, args: string[], cwd: string, timeoutMs = 120_000): Promise<{ stdout: string; stderr: string }> {
+function runExec(
+  cmd: string,
+  args: string[],
+  cwd: string,
+  timeoutMs = 120_000,
+  env?: NodeJS.ProcessEnv,
+): Promise<{ stdout: string; stderr: string }> {
   return new Promise((resolve, reject) => {
     execFile(
       cmd,
       args,
-      { cwd, timeout: timeoutMs, windowsHide: true, encoding: 'utf8', maxBuffer: 8 * 1024 * 1024 },
+      { cwd, timeout: timeoutMs, windowsHide: true, encoding: 'utf8', maxBuffer: 8 * 1024 * 1024, ...(env ? { env } : {}) },
       (err, stdout, stderr) => {
         if (err) {
           reject(new Error((stderr || stdout || err.message).trim().slice(0, 400)));
@@ -244,7 +254,7 @@ async function installAntigravity(
   }
 
   onProgress({ stage: 'verifying', pct: 96 });
-  const ver = await probeCommandVersion('agy', ensureEmptySandboxDir(), 6000);
+  const ver = await probeCommandVersion('agy', ensureEmptySandboxDir(), 6000, opts?.configDir);
   if (!ver) {
     throw new BridgeError('upstream_error', 'Antigravity 安装校验失败');
   }
@@ -321,7 +331,7 @@ async function installCodex(
   }
 
   onProgress({ stage: 'verifying', pct: 96 });
-  const ver = await probeCommandVersion('codex', ensureEmptySandboxDir(), 6000);
+  const ver = await probeCommandVersion('codex', ensureEmptySandboxDir(), 6000, opts?.configDir);
   if (!ver) {
     throw new BridgeError('upstream_error', 'Codex 安装校验失败');
   }
@@ -402,27 +412,58 @@ async function installWorkBuddy(
   const npmRunner = await ensureNpmRuntime(onProgress, opts);
   onProgress({ stage: 'installing', pct: 60 });
 
-  await runExec(
-    npmRunner.cmd,
-    [
-      ...npmRunner.preArgs,
-      'install',
-      '--prefix',
-      prefixDir,
-      '--no-audit',
-      '--no-fund',
-      '--omit=optional',
-      '@tencent-ai/codebuddy-code',
-      '--registry=https://registry.npmmirror.com',
-    ],
-    ensureEmptySandboxDir(),
-    180_000,
-  );
+  const installEnv = buildChildProcessEnv(opts?.configDir);
+  const nodeDir = path.dirname(npmRunner.cmd);
+  if (nodeDir) {
+    const existingKeys = Object.keys(installEnv).filter(k => k.toLowerCase() === 'path');
+    const curPath = existingKeys.map(k => installEnv[k] || '').filter(Boolean).join(path.delimiter);
+    for (const k of existingKeys) delete installEnv[k];
+    installEnv.PATH = curPath ? `${nodeDir}${path.delimiter}${curPath}` : nodeDir;
+  }
+
+  const registries = ['https://registry.npmmirror.com', 'https://registry.npmjs.org'];
+  let lastInstallErr: unknown;
+  let installed = false;
+  for (let i = 0; i < registries.length; i++) {
+    if (opts?.signal?.aborted) throw new Error('安装已取消');
+    try {
+      await runExec(
+        npmRunner.cmd,
+        [
+          ...npmRunner.preArgs,
+          'install',
+          '--prefix',
+          prefixDir,
+          '--no-audit',
+          '--no-fund',
+          '--omit=optional',
+          '@tencent-ai/codebuddy-code',
+          `--registry=${registries[i]}`,
+        ],
+        ensureEmptySandboxDir(),
+        180_000,
+        installEnv,
+      );
+      installed = true;
+      break;
+    } catch (err) {
+      lastInstallErr = err;
+    }
+  }
+  if (!installed) {
+    const detail = lastInstallErr instanceof Error ? lastInstallErr.message : String(lastInstallErr || '');
+    throw new BridgeError('upstream_error', `WorkBuddy / CodeBuddy 安装失败${detail ? `：${detail}` : ''}`);
+  }
 
   onProgress({ stage: 'verifying', pct: 96 });
-  const ver = await probeCommandVersion('codebuddy', ensureEmptySandboxDir(), 6000);
+  const ver = await probeCommandVersion('codebuddy', ensureEmptySandboxDir(), 10_000, opts?.configDir);
   if (!ver) {
-    throw new BridgeError('upstream_error', 'WorkBuddy / CodeBuddy 安装校验失败');
+    const binDir = path.join(prefixDir, 'node_modules', '.bin');
+    const hasBin = fs.existsSync(binDir) ? fs.readdirSync(binDir).slice(0, 8).join(',') : 'missing';
+    throw new BridgeError(
+      'upstream_error',
+      `WorkBuddy / CodeBuddy 安装校验失败（prefix=${prefixDir}, .bin=${hasBin}, runner=${path.basename(npmRunner.preArgs[0] || npmRunner.cmd)}）`,
+    );
   }
   onProgress({ stage: 'done', pct: 100 });
   return ver;
@@ -455,17 +496,20 @@ export type ProviderLoginStatus = {
   active: boolean;
   status: 'idle' | 'starting' | 'waiting_browser' | 'needs_code' | 'submitting' | 'succeeded' | 'failed';
   authUrl?: string;
+  browserOpened?: boolean;
   userCode?: string;
   needsCode: boolean;
   acceptsCode: boolean;
   promptHint?: string;
   error?: string;
+  errorMessage?: string;
 };
 
 type ActiveLoginSession = {
   provider: LocalProviderId;
   child: ChildProcess;
   authUrl?: string;
+  browserOpened?: boolean;
   userCode?: string;
   needsCode: boolean;
   acceptsCode: boolean;
@@ -502,12 +546,13 @@ function cleanupLoginSession(provider: LocalProviderId): void {
   activeLoginSessions.delete(provider);
   clearTimeout(prev.killTimer);
   if (!prev.exited && !prev.child.killed) {
-    try {
-      prev.child.stdin?.end();
-    } catch {}
-    try {
-      prev.child.kill('SIGTERM');
-    } catch {}
+    killChildProcess(prev.child);
+  }
+}
+
+export function cleanupAllLoginSessions(): void {
+  for (const provider of [...activeLoginSessions.keys()]) {
+    cleanupLoginSession(provider);
   }
 }
 
@@ -515,15 +560,17 @@ function toPublicLoginStatus(s: ActiveLoginSession | undefined): ProviderLoginSt
   if (!s) {
     return { active: false, status: 'idle', needsCode: false, acceptsCode: false };
   }
+  const alive = !s.exited;
   return {
-    active: !s.exited,
+    active: alive,
     status: s.status,
-    ...(s.authUrl ? { authUrl: s.authUrl } : {}),
-    ...(s.userCode ? { userCode: s.userCode } : {}),
-    needsCode: s.needsCode,
-    acceptsCode: !s.exited && (s.acceptsCode || s.needsCode),
+    ...(alive && s.authUrl ? { authUrl: s.authUrl } : {}),
+    ...(alive && s.browserOpened ? { browserOpened: true } : {}),
+    ...(alive && s.userCode ? { userCode: s.userCode } : {}),
+    needsCode: alive && s.needsCode,
+    acceptsCode: alive && (s.acceptsCode || s.needsCode),
     ...(s.promptHint ? { promptHint: s.promptHint } : {}),
-    ...(s.error ? { error: s.error } : {}),
+    ...(s.error ? { error: s.error, errorMessage: s.error } : {}),
   };
 }
 
@@ -583,21 +630,217 @@ export async function submitProviderLoginCode(
   return toPublicLoginStatus(session);
 }
 
+function resolveProviderLoginBin(provider: LocalProviderId): string {
+  if (provider === 'antigravity') return process.env.ANTIGRAVITY_BIN?.trim() || 'agy';
+  if (provider === 'codex') return process.env.CODEX_BIN?.trim() || 'codex';
+  return process.env.WORKBUDDY_BIN?.trim() || process.env.CODEBUDDY_BIN?.trim() || 'codebuddy';
+}
+
+async function launchWorkBuddyAcpLogin(opts?: {
+  configDir?: string;
+  authMethod?: string;
+  openBrowser?: boolean;
+}): Promise<{
+  started: true;
+  authUrl?: string;
+  browserOpened?: boolean;
+  needsCode: boolean;
+  acceptsCode: boolean;
+  promptHint?: string;
+}> {
+  cleanupLoginSession('workbuddy');
+
+  const bin = resolveProviderLoginBin('workbuddy');
+  const resolved = resolveSafeCommand(bin, ['--acp'], opts?.configDir);
+  if (!resolved) {
+    throw new BridgeError('missing_binary', '请先安装 WorkBuddy');
+  }
+
+  const sandboxDir = ensureEmptySandboxDir(undefined, 'workbuddy-login');
+  // Suppress CodeBuddy's own OS browser spawn so the bridge controls a single clean browser open
+  // (and tests can disable browser launching via openBrowser: false). CodeBuddy still emits
+  // `_codebuddy.ai/authUrl` and continues polling until the user completes sign-in.
+  const spawnEnv = buildChildProcessEnv(opts?.configDir, {
+    TERM: 'dumb',
+    NO_COLOR: '1',
+    BROWSER: '__interview_bridge_handled__',
+  });
+  const child = spawn(resolved.command, resolved.args, {
+    cwd: sandboxDir,
+    shell: false,
+    windowsHide: true,
+    stdio: ['pipe', 'pipe', 'pipe'],
+    env: spawnEnv,
+  }) as ChildProcessWithoutNullStreams;
+
+  const killTimer = setTimeout(() => {
+    cleanupLoginSession('workbuddy');
+  }, 6 * 60_000);
+  if (typeof (killTimer as { unref?: () => void }).unref === 'function') {
+    (killTimer as { unref: () => void }).unref();
+  }
+
+  const session: ActiveLoginSession = {
+    provider: 'workbuddy',
+    child,
+    needsCode: false,
+    acceptsCode: false,
+    output: '',
+    status: 'starting',
+    exited: false,
+    exitCode: null,
+    killTimer,
+    exitWaiters: [],
+  };
+  activeLoginSessions.set('workbuddy', session);
+
+  const isCurrent = () => activeLoginSessions.get('workbuddy') === session;
+  const rpc = new JsonRpcStdioClient(child);
+  rpc.setServerRequestHandler(() => ({ outcome: { outcome: 'cancelled' }, approved: false }));
+
+  let settleInitial: (() => void) | null = null;
+  const initialReady = new Promise<void>(resolve => {
+    let done = false;
+    const finish = () => {
+      if (done) return;
+      done = true;
+      clearTimeout(timer);
+      resolve();
+    };
+    settleInitial = finish;
+    const timer = setTimeout(finish, 12_000);
+  });
+
+  const finishSession = (succeeded: boolean, code: number | null, errMsg?: string) => {
+    if (session.exited) return;
+    clearTimeout(killTimer);
+    session.exited = true;
+    session.exitCode = code;
+    if (succeeded) {
+      session.status = 'succeeded';
+      session.error = undefined;
+    } else {
+      session.status = 'failed';
+      session.error = (errMsg || rpc.stderrSummary() || 'WorkBuddy 登录失败，请重试').slice(0, 260);
+    }
+    killChildProcess(child);
+    const waiters = session.exitWaiters.splice(0);
+    for (const w of waiters) w(code);
+    settleInitial?.();
+  };
+
+  rpc.onNotification((method, params) => {
+    if (!isCurrent()) return;
+    const rawUrl =
+      typeof params.authUrl === 'string'
+        ? params.authUrl.trim()
+        : method.toLowerCase().includes('auth') && typeof params.url === 'string'
+          ? params.url.trim()
+          : '';
+    if (rawUrl && /^https:\/\//i.test(rawUrl) && !session.authUrl) {
+      session.authUrl = rawUrl;
+      if (session.status === 'starting') session.status = 'waiting_browser';
+      if (opts?.openBrowser !== false && !session.browserOpened) {
+        openUrlInDefaultBrowser(rawUrl);
+        session.browserOpened = true;
+      }
+      settleInitial?.();
+    }
+  });
+
+  child.once('exit', code => {
+    if (session.exited || session.status === 'succeeded' || session.status === 'failed') return;
+    finishSession(false, code, rpc.stderrSummary() || `WorkBuddy 登录进程退出 (code=${code ?? 'null'})`);
+  });
+
+  child.once('error', err => {
+    if (session.exited || session.status === 'succeeded' || session.status === 'failed') return;
+    finishSession(false, 1, err.message || '启动 WorkBuddy 登录进程失败');
+  });
+
+  void (async () => {
+    try {
+      const initRes = (await rpc.request(
+        'initialize',
+        {
+          protocolVersion: 1,
+          clientInfo: { name: 'interview-study-bridge', version: BRIDGE_VERSION },
+          capabilities: {},
+        },
+        20_000,
+      )) as Record<string, unknown>;
+      if (!isCurrent() || session.exited) return;
+
+      const requestedRaw = (opts?.authMethod || '').trim();
+      const requested =
+        requestedRaw === 'external' || requestedRaw === 'internal' || requestedRaw === 'iOA' || requestedRaw === 'selfhosted'
+          ? requestedRaw
+          : 'internal';
+      const availableIds = Array.isArray(initRes?.authMethods)
+        ? initRes.authMethods
+            .map(m =>
+              m && typeof m === 'object' && typeof (m as Record<string, unknown>).id === 'string'
+                ? String((m as Record<string, unknown>).id).trim()
+                : '',
+            )
+            .filter(Boolean)
+        : [];
+      const methodId =
+        availableIds.length === 0
+          ? requested
+          : availableIds.includes(requested)
+            ? requested
+            : availableIds.includes('internal')
+              ? 'internal'
+              : availableIds.includes('external')
+                ? 'external'
+                : availableIds[0];
+
+      await rpc.request('authenticate', { methodId }, 5 * 60_000);
+      if (!isCurrent()) return;
+      finishSession(true, 0);
+    } catch (err) {
+      if (!isCurrent()) return;
+      const msg = err instanceof Error ? err.message : String(err || '');
+      finishSession(false, 1, msg || rpc.stderrSummary() || 'WorkBuddy 登录失败，请重试');
+    }
+  })();
+
+  await initialReady;
+
+  if (session.status === 'failed') {
+    throw new BridgeError('upstream_error', session.error || 'WorkBuddy 启动登录失败');
+  }
+
+  return {
+    started: true,
+    ...(session.authUrl ? { authUrl: session.authUrl } : {}),
+    ...(session.browserOpened ? { browserOpened: true } : {}),
+    needsCode: false,
+    acceptsCode: false,
+    ...(session.promptHint ? { promptHint: session.promptHint } : {}),
+  };
+}
+
 export async function launchProviderLogin(
   provider: LocalProviderId,
-  opts?: { configDir?: string },
+  opts?: { configDir?: string; authMethod?: string; openBrowser?: boolean },
 ): Promise<{
   started: true;
   authUrl?: string;
+  browserOpened?: boolean;
   userCode?: string;
   needsCode?: boolean;
   acceptsCode?: boolean;
   promptHint?: string;
 }> {
-  const spec: Record<LocalProviderId, { bin: string; args: string[]; label: string; acceptsCode: boolean }> = {
-    antigravity: { bin: 'agy', args: ['acp', '--login'], label: 'Antigravity', acceptsCode: true },
-    codex: { bin: 'codex', args: ['login'], label: 'Codex', acceptsCode: false },
-    workbuddy: { bin: 'codebuddy', args: ['login'], label: 'WorkBuddy', acceptsCode: false },
+  if (provider === 'workbuddy') {
+    return launchWorkBuddyAcpLogin(opts);
+  }
+
+  const spec: Record<Exclude<LocalProviderId, 'workbuddy'>, { bin: string; args: string[]; label: string; acceptsCode: boolean }> = {
+    antigravity: { bin: resolveProviderLoginBin('antigravity'), args: ['acp', '--login'], label: 'Antigravity', acceptsCode: true },
+    codex: { bin: resolveProviderLoginBin('codex'), args: ['login'], label: 'Codex', acceptsCode: false },
   };
   const cfg = spec[provider];
   if (!cfg) {
@@ -715,6 +958,9 @@ export async function launchProviderLogin(
   }
 
   const s = res.session;
+  if (s.status === 'failed') {
+    throw new BridgeError('upstream_error', s.error || `${cfg.label} 启动登录失败`);
+  }
   return {
     started: true,
     ...(s.authUrl ? { authUrl: s.authUrl } : {}),

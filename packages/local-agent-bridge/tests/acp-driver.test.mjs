@@ -204,9 +204,66 @@ test('ACP driver supports WorkBuddy configOptions, fallback default model, and a
   process.env.MOCK_ACP_MODE = 'auth_error';
   const authDet = await wb.detect(true);
   assert.equal(authDet.status, 'auth_required');
-  assert.equal(authDet.loginHint, 'codebuddy login');
+  assert.equal(authDet.loginHint, 'codebuddy (/login)');
  } finally {
   await wb.dispose();
+  if (prevWb === undefined) delete process.env.WORKBUDDY_BIN;
+  else process.env.WORKBUDDY_BIN = prevWb;
+  if (prevMode === undefined) delete process.env.MOCK_ACP_MODE;
+  else process.env.MOCK_ACP_MODE = prevMode;
+ }
+});
+
+test('WorkBuddy login uses ACP authenticate (internal WeChat & external Google/GitHub) and emits authUrl', async () => {
+ const prevWb = process.env.WORKBUDDY_BIN;
+ const prevMode = process.env.MOCK_ACP_MODE;
+ process.env.WORKBUDDY_BIN = MOCK_ACP;
+ process.env.MOCK_ACP_MODE = 'workbuddy_config';
+
+ const token = 'brg_' + 'd'.repeat(64);
+ const wb = createWorkBuddyDriver();
+ const pool = new DriverProcessPool([wb]);
+ const running = await startBridgeServer({ port: 0, token, pool });
+
+ try {
+  // Default (internal / WeChat)
+  const resInternal = await fetch(`${running.url}/v1/tools/login`, {
+   method: 'POST',
+   headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${token}` },
+   body: JSON.stringify({ provider: 'workbuddy', openBrowser: false }),
+  });
+  assert.equal(resInternal.status, 200);
+  const dataInternal = await resInternal.json();
+  assert.equal(dataInternal.ok, true);
+  assert.equal(dataInternal.authUrl, 'https://copilot.tencent.com/login?platform=CLI&state=mock-internal');
+  assert.equal(dataInternal.needsCode, false);
+  assert.equal(dataInternal.acceptsCode, false);
+
+  // Wait for mock authenticate completion
+  let stJson = null;
+  for (let i = 0; i < 20; i++) {
+   const stRes = await fetch(`${running.url}/v1/tools/login/status?provider=workbuddy`, {
+    headers: { Authorization: `Bearer ${token}` },
+   });
+   stJson = await stRes.json();
+   if (stJson.status === 'succeeded') break;
+   await new Promise(r => setTimeout(r, 40));
+  }
+  assert.equal(stJson?.status, 'succeeded');
+  assert.equal(stJson?.active, false);
+
+  // Explicit external (Google / GitHub)
+  const resExternal = await fetch(`${running.url}/v1/tools/login`, {
+   method: 'POST',
+   headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${token}` },
+   body: JSON.stringify({ provider: 'workbuddy', method: 'external', openBrowser: false }),
+  });
+  assert.equal(resExternal.status, 200);
+  const dataExternal = await resExternal.json();
+  assert.equal(dataExternal.ok, true);
+  assert.equal(dataExternal.authUrl, 'https://www.codebuddy.ai/login?platform=CLI&state=mock-external');
+ } finally {
+  await running.close();
   if (prevWb === undefined) delete process.env.WORKBUDDY_BIN;
   else process.env.WORKBUDDY_BIN = prevWb;
   if (prevMode === undefined) delete process.env.MOCK_ACP_MODE;
